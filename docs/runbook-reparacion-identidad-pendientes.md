@@ -341,7 +341,8 @@ precondición del entorno que falle (host, commit, backup, postcheck) sale con 1
    DEPLOY_TARGET=vpsovhcloudsoprotelco \
    EXPECTED_SHA=$(git rev-parse HEAD) \
    BACKUP_FILE=<ruta>/drogueria-data-backup-<fecha>.tar.gz \
-     ./scripts/run-orion-identity-repair.sh <superadmin id> | tee orion-dry-run.txt
+     ./scripts/run-orion-identity-repair.sh <superadmin id> \
+     | tee /var/tmp/orion-dry-run.txt
    ```
 
    El wrapper verifica el host, el commit y el árbol limpio, y comprueba el
@@ -349,8 +350,10 @@ precondición del entorno que falle (host, commit, backup, postcheck) sale con 1
    conteos y stock y corre `repair-codes` y luego `repair-merges` en dry-run.
    Con la foto sin cambios, reinicia web.
 
-   Leé `orion-dry-run.txt` completo: renombres, merges, `bloqueados` con su
-   motivo, `revisión manual`, `bloqueos de preflight` y la línea `totales:`.
+   Leé `/var/tmp/orion-dry-run.txt` completo. Se guarda fuera del repositorio
+   para que la guarda del árbol limpio no bloquee la siguiente corrida. Revisá
+   renombres, merges, `bloqueados` con su motivo, `revisión manual`, `bloqueos
+   de preflight` y la línea `totales:`.
 
    - **Salida 3**: hay bloqueos de preflight. **No apliques.** Cada línea dice
      qué producto necesita qué código y quién lo ocupa (por ejemplo, un
@@ -369,7 +372,8 @@ precondición del entorno que falle (host, commit, backup, postcheck) sale con 1
    EXPECTED_SHA=$(git rev-parse HEAD) \
    BACKUP_FILE=<ruta>/drogueria-data-backup-<fecha>.tar.gz \
    CONFIRM_ORION_IDENTITY_REPAIR=apply-orion-identity-repair \
-     ./scripts/run-orion-identity-repair.sh <superadmin id> --apply | tee orion-apply.txt
+     ./scripts/run-orion-identity-repair.sh <superadmin id> --apply \
+     | tee /var/tmp/orion-apply.txt
    ```
 
    Repite los dos dry-runs. Después aplica `repair-codes` y **luego**

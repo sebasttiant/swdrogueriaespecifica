@@ -66,7 +66,7 @@ printf '%s\n' "$*" >> "$CALLS"
 case "$*" in
   "compose build"*) exit 0 ;;
   *"compose ps -q"*) printf 'cid\n' ;;
-  inspect*) printf 'healthy\n' ;;
+  inspect*) printf '%s\n' "${FAKE_HEALTH:-healthy}" ;;
   *"compose exec -T postgres"*)
     cat > /dev/null
     n="$(cat "$SNAPS" 2>/dev/null || printf 0)"; n=$((n + 1)); printf '%s' "$n" > "$SNAPS"
@@ -143,20 +143,20 @@ printf '%s\n' "$ORDER" | sed -n 1p | grep -Fq 'compose build repair-codes repair
 printf '%s\n' "$ORDER" | sed -n 2p | grep -Fq 'compose stop web' || fail "no detiene web antes de leer: $ORDER"
 printf '%s\n' "$ORDER" | sed -n 3p | grep -Fq 'repair-codes --actor=sa-1' || fail "repair-codes no va primero: $ORDER"
 printf '%s\n' "$ORDER" | sed -n 4p | grep -Fq 'repair-merges --actor=sa-1' || fail "repair-merges no va segundo: $ORDER"
-printf '%s\n' "$ORDER" | sed -n 5p | grep -Fq 'compose up -d --no-deps web' || fail "no reinicia web: $ORDER"
+printf '%s\n' "$ORDER" | sed -n 5p | grep -Fq 'compose up -d --no-deps --no-recreate web' || fail "no reinicia web sin recrearla: $ORDER"
 
 FAKE_CODES_DRY_EXIT=3 run
 expect_status 3 'bloqueos en repair-codes'
 calls | grep -E 'compose run .*repair-merges' >/dev/null && fail 'siguió a repair-merges con bloqueos'
-calls | grep -Fq 'compose up -d --no-deps web' || fail 'no reinició web tras un dry-run bloqueado'
+calls | grep -Fq 'compose up -d --no-deps --no-recreate web' || fail 'no reinició web tras un dry-run bloqueado'
 
 FAKE_MERGES_DRY_EXIT=3 run
 expect_status 3 'bloqueos en repair-merges'
-calls | grep -Fq 'compose up -d --no-deps web' || fail 'no reinició web tras bloqueos de merges'
+calls | grep -Fq 'compose up -d --no-deps --no-recreate web' || fail 'no reinició web tras bloqueos de merges'
 
 FAKE_CODES_DRY_EXIT=2 run
 expect_status 1 'actor rechazado por la herramienta'
-calls | grep -Fq 'compose up -d --no-deps web' || fail 'no reinició web tras una guarda de la herramienta'
+calls | grep -Fq 'compose up -d --no-deps --no-recreate web' || fail 'no reinició web tras una guarda de la herramienta'
 
 # --- Apply -----------------------------------------------------------------
 ARGS=(sa-1 --apply)
@@ -168,18 +168,26 @@ printf '%s\n' "$APPLY_ORDER" | sed -n 3p | grep -Fq 'ORION_REPAIR_CONFIRM=apply-
 printf '%s\n' "$APPLY_ORDER" | sed -n 4p | grep -Fq 'ORION_REPAIR_CONFIRM=apply-orion-conflict-merge repair-merges --actor=sa-1 --apply' \
   || fail "repair-merges --apply no va después: $APPLY_ORDER"
 printf '%s' "$OUT" | grep -Fq "bash scripts/restore-data.sh '$TMP/backups/b.tar.gz'" || fail 'no imprime el rollback exacto'
-calls | grep -Fq 'compose up -d --no-deps web' || fail 'no reinició web tras apply limpio'
+calls | grep -Fq 'compose up -d --no-deps --no-recreate web' || fail 'no reinició web tras apply limpio'
+
+run CONFIRM_ORION_IDENTITY_REPAIR=apply-orion-identity-repair FAKE_HEALTH=unhealthy
+expect_status 1 'web no vuelve healthy tras apply'
+UP_LINE="$(calls | grep -n 'compose up -d --no-deps --no-recreate web' | tail -1 | cut -d: -f1)"
+STOP_LINE="$(calls | grep -n 'compose stop web' | tail -1 | cut -d: -f1)"
+[ -n "$UP_LINE" ] && [ -n "$STOP_LINE" ] && [ "$STOP_LINE" -gt "$UP_LINE" ] ||
+  fail 'no volvió a detener web después de un health check rojo'
+printf '%s' "$OUT" | grep -Fq 'queda DETENIDA' || fail 'no informa aislamiento tras health check rojo'
 
 run CONFIRM_ORION_IDENTITY_REPAIR=apply-orion-identity-repair \
   FAKE_SNAPSHOT_AFTER='products=10|batch_qty=99|lot_on_hand=50|pendings=7|missing_items=3'
 expect_status 1 'stock cambiado tras apply'
-calls | grep -Fq 'compose up -d --no-deps web' && fail 'reinició web con postchecks rojos'
+calls | grep -Fq 'compose up -d --no-deps --no-recreate web' && fail 'reinició web con postchecks rojos'
 printf '%s' "$OUT" | grep -Fq "bash scripts/restore-data.sh '$TMP/backups/b.tar.gz'" || fail 'no imprime rollback tras postcheck rojo'
 
 run CONFIRM_ORION_IDENTITY_REPAIR=apply-orion-identity-repair FAKE_CODES_APPLY_EXIT=1
 expect_status 1 'repair-codes falló en apply'
 calls | grep -E 'repair-merges.*--apply' >/dev/null && fail 'siguió a merges tras fallar codes'
-calls | grep -Fq 'compose up -d --no-deps web' && fail 'reinició web tras un apply fallido'
+calls | grep -Fq 'compose up -d --no-deps --no-recreate web' && fail 'reinició web tras un apply fallido'
 
 run CONFIRM_ORION_IDENTITY_REPAIR=apply-orion-identity-repair FAKE_CODES_DRY_EXIT=3
 expect_status 3 'apply con bloqueos en el dry-run previo'

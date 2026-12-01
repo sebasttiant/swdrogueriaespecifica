@@ -95,13 +95,18 @@ print_rollback() {
 }
 
 restart_web() {
-  docker compose up -d --no-deps "$WEB_SERVICE"
+  # El wrapper no exporta APP_COMMIT como deploy.sh. No recrear evita reemplazar
+  # el contenedor desplegado por otro identificado como commit "unknown".
+  docker compose up -d --no-deps --no-recreate "$WEB_SERVICE"
   local deadline status
   deadline=$(($(date +%s) + HEALTH_TIMEOUT))
   until status="$(docker compose ps -q "$WEB_SERVICE" | xargs -r docker inspect -f '{{.State.Health.Status}}' 2>/dev/null)" \
     && [ "$status" = "healthy" ]; do
     if [ "$(date +%s)" -ge "$deadline" ]; then
       echo "ERROR: '$WEB_SERVICE' no llegó a healthy (estado: ${status:-desconocido})." >&2
+      # `compose up -d` ya pudo dejar la aplicación aceptando escrituras. La
+      # ventana vuelve a cerrarse antes de recomendar diagnóstico o rollback.
+      docker compose stop "$WEB_SERVICE" || true
       return 1
     fi
     sleep 3
