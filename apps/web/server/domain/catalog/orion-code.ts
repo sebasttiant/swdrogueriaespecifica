@@ -80,3 +80,52 @@ export function orionCodeVariants(raw: string): string[] {
   if (!isDigits(core)) return [core];
   return [core, `A${core}`, `A-${core}`, `SKU${core}`];
 }
+
+/**
+ * La clave con la que las herramientas de REPARACIÓN agrupan filas.
+ *
+ * Más estricta que `orionNumericCore` a propósito: un número escrito distinto
+ * (`31972`, `a-31972`) sí es la misma identidad, pero un código fuera de la
+ * convención solo es igual a sí mismo —recortado, CON su caja—. Agrupar
+ * `Ori-8842a` con `ORI-8842A` llevaría a fusionar dos productos sobre una
+ * suposición, y un merge no se deshace.
+ */
+export function orionRepairGroupKey(raw: string): string {
+  const code = raw.trim();
+  const stripped = code.replace(ORION_PREFIX, "");
+  return isDigits(stripped) ? stripped : code;
+}
+
+export type CaseOnlyOrionCollision<T extends { id: string; orionCode: string }> = {
+  /** El código en mayúsculas que comparten. */
+  key: string;
+  products: T[];
+};
+
+/**
+ * Códigos fuera de convención que SOLO difieren en mayúsculas.
+ *
+ * No se fusionan ni se renombran: se informan para que una persona decida.
+ * Copias idénticas tras recortar espacios no cuentan (eso sí es el mismo
+ * código), y los números escritos distinto tampoco (los resuelve el núcleo).
+ */
+export function findCaseOnlyOrionCollisions<T extends { id: string; orionCode: string }>(
+  products: readonly T[],
+): CaseOnlyOrionCollision<T>[] {
+  const byFolded = new Map<string, T[]>();
+  for (const product of products) {
+    const key = orionRepairGroupKey(product.orionCode);
+    if (isDigits(key)) continue;
+    const folded = key.toUpperCase();
+    const group = byFolded.get(folded);
+    if (group) group.push(product);
+    else byFolded.set(folded, [product]);
+  }
+
+  const collisions: CaseOnlyOrionCollision<T>[] = [];
+  for (const [key, group] of byFolded) {
+    const spellings = new Set(group.map((product) => orionRepairGroupKey(product.orionCode)));
+    if (spellings.size > 1) collisions.push({ key, products: group });
+  }
+  return collisions;
+}
