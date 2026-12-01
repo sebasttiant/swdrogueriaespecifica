@@ -69,6 +69,7 @@ export const ORION_REPAIR_CONFIRM_ENV = "ORION_REPAIR_CONFIRM";
 export const ORION_REPAIR_CONFIRMATIONS = {
   codes: "apply-orion-code-normalization",
   merges: "apply-orion-conflict-merge",
+  stockMerges: "apply-orion-stock-consolidation",
 } as const;
 
 export type OrionRepairTool = keyof typeof ORION_REPAIR_CONFIRMATIONS;

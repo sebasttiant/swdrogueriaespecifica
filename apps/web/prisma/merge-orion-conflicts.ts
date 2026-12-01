@@ -2,14 +2,15 @@
  * WINDOW 3 — fusiona productos con el mismo número de Orión escrito distinto.
  * Corre DESPUÉS de `repair-codes`.
  *
- *   docker compose run --rm --no-deps repair-merges --actor=<user id>
  *   docker compose run --rm --no-deps \
- *     -e ORION_REPAIR_CONFIRM=apply-orion-conflict-merge \
- *     repair-merges --actor=<user id> --apply
+ *     repair-merges --actor=<user id> --consolidate-stock
+ *   docker compose run --rm --no-deps \
+ *     -e ORION_REPAIR_CONFIRM=apply-orion-stock-consolidation \
+ *     repair-merges --actor=<user id> --consolidate-stock --apply
  *
- * Sin `--apply` + confirmación exacta no escribe nada. Revisá merges,
- * bloqueados (stock en varias copias: se saltan, nunca se mueve inventario),
- * revisión manual y bloqueos de preflight antes de aplicar.
+ * Sin `--apply` + confirmación exacta no escribe nada. `--consolidate-stock`
+ * conserva el id y la cantidad de cada lote legado, reasigna su producto y
+ * renombra solo códigos de lote que colisionarían bajo el sobreviviente.
  *
  * `--actor` tiene que ser un SUPERADMIN existente, activo y no archivado (se
  * valida también en dry-run).
@@ -32,8 +33,13 @@ import {
 } from "@/server/services/orion-conflict-merge.service";
 
 async function main(): Promise<number> {
-  const options = parseOrionRepairCli(process.argv.slice(2), process.env);
-  const report = await mergeOrionConflicts(options);
+  const argv = process.argv.slice(2);
+  const consolidateStock = argv.includes("--consolidate-stock");
+  const options = parseOrionRepairCli(
+    argv.filter((arg) => arg !== "--consolidate-stock"),
+    process.env,
+  );
+  const report = await mergeOrionConflicts({ ...options, consolidateStock });
   console.log(formatOrionMergeReport(report));
   return mergeExitCode(report);
 }

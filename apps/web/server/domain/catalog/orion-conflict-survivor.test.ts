@@ -29,6 +29,42 @@ describe("pickOrionConflictSurvivor", () => {
     expect(decision).toEqual({ status: "pick", survivorId: "can" });
   });
 
+  it("con consolidación y una sola copia con stock, la conserva (cero lotes movidos)", () => {
+    const decision = pickOrionConflictSurvivor(
+      "A800",
+      [
+        { id: "can", orionCode: "A800", stock: 0, createdAt: day(1) },
+        { id: "stocked", orionCode: "a-800", stock: 4, createdAt: day(3) },
+      ],
+      { consolidateStock: true },
+    );
+    expect(decision).toEqual({ status: "pick", survivorId: "stocked" });
+  });
+
+  it("con consolidación y varias copias con stock prefiere la canónica", () => {
+    const decision = pickOrionConflictSurvivor(
+      "A800",
+      [
+        { id: "raw", orionCode: "800", stock: 3, createdAt: day(1) },
+        { id: "can", orionCode: "A800", stock: 2, createdAt: day(4) },
+      ],
+      { consolidateStock: true },
+    );
+    expect(decision).toEqual({ status: "pick", survivorId: "can" });
+  });
+
+  it("con consolidación, varias copias con stock y sin canónica elige la más vieja", () => {
+    const decision = pickOrionConflictSurvivor(
+      "A800",
+      [
+        { id: "newer", orionCode: "a-800", stock: 9, createdAt: day(6) },
+        { id: "older", orionCode: "800", stock: 1, createdAt: day(2) },
+      ],
+      { consolidateStock: true },
+    );
+    expect(decision).toEqual({ status: "pick", survivorId: "older" });
+  });
+
   it("sin stock ni canónico elige la más vieja", () => {
     const decision = pickOrionConflictSurvivor("A50", [
       { id: "newer", orionCode: "a-50", stock: 0, createdAt: day(5) },

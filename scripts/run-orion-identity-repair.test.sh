@@ -73,7 +73,7 @@ case "$*" in
     if [ "$n" -ge 2 ] && [ -n "${FAKE_SNAPSHOT_AFTER:-}" ]; then
       printf '%s\n' "$FAKE_SNAPSHOT_AFTER"
     else
-      printf 'products=10|batch_qty=100|lot_on_hand=50|pendings=7|missing_items=3\n'
+      printf 'products=10|batch_rows=4|batch_qty=100|lot_on_hand=50|reservations=2|reserved_qty=8|allocations=3|allocated_qty=9|entries=4|pendings=7|missing_items=3\n'
     fi
     ;;
   *"repair-codes"*"--apply"*) exit "${FAKE_CODES_APPLY_EXIT:-0}" ;;
@@ -142,7 +142,7 @@ ORDER="$(calls | grep -nE 'compose (build|stop|run|up)' | cut -d: -f2-)"
 printf '%s\n' "$ORDER" | sed -n 1p | grep -Fq 'compose build repair-codes repair-merges' || fail "no construye primero: $ORDER"
 printf '%s\n' "$ORDER" | sed -n 2p | grep -Fq 'compose stop web' || fail "no detiene web antes de leer: $ORDER"
 printf '%s\n' "$ORDER" | sed -n 3p | grep -Fq 'repair-codes --actor=sa-1' || fail "repair-codes no va primero: $ORDER"
-printf '%s\n' "$ORDER" | sed -n 4p | grep -Fq 'repair-merges --actor=sa-1' || fail "repair-merges no va segundo: $ORDER"
+printf '%s\n' "$ORDER" | sed -n 4p | grep -Fq 'repair-merges --actor=sa-1 --consolidate-stock' || fail "repair-merges no previsualiza la consolidación: $ORDER"
 printf '%s\n' "$ORDER" | sed -n 5p | grep -Fq 'compose up -d --no-deps --no-recreate web' || fail "no reinicia web sin recrearla: $ORDER"
 
 FAKE_CODES_DRY_EXIT=3 run
@@ -165,8 +165,8 @@ expect_status 0 'apply limpio'
 APPLY_ORDER="$(calls | grep -E 'compose run' | cut -d' ' -f3-)"
 printf '%s\n' "$APPLY_ORDER" | sed -n 3p | grep -Fq 'ORION_REPAIR_CONFIRM=apply-orion-code-normalization repair-codes --actor=sa-1 --apply' \
   || fail "repair-codes --apply no va antes que merges: $APPLY_ORDER"
-printf '%s\n' "$APPLY_ORDER" | sed -n 4p | grep -Fq 'ORION_REPAIR_CONFIRM=apply-orion-conflict-merge repair-merges --actor=sa-1 --apply' \
-  || fail "repair-merges --apply no va después: $APPLY_ORDER"
+printf '%s\n' "$APPLY_ORDER" | sed -n 4p | grep -Fq 'ORION_REPAIR_CONFIRM=apply-orion-stock-consolidation repair-merges --actor=sa-1 --consolidate-stock --apply' \
+  || fail "repair-merges no aplica la consolidación protegida: $APPLY_ORDER"
 printf '%s' "$OUT" | grep -Fq "bash scripts/restore-data.sh '$TMP/backups/b.tar.gz'" || fail 'no imprime el rollback exacto'
 calls | grep -Fq 'compose up -d --no-deps --no-recreate web' || fail 'no reinició web tras apply limpio'
 
@@ -179,7 +179,7 @@ STOP_LINE="$(calls | grep -n 'compose stop web' | tail -1 | cut -d: -f1)"
 printf '%s' "$OUT" | grep -Fq 'queda DETENIDA' || fail 'no informa aislamiento tras health check rojo'
 
 run CONFIRM_ORION_IDENTITY_REPAIR=apply-orion-identity-repair \
-  FAKE_SNAPSHOT_AFTER='products=10|batch_qty=99|lot_on_hand=50|pendings=7|missing_items=3'
+  FAKE_SNAPSHOT_AFTER='products=10|batch_rows=4|batch_qty=99|lot_on_hand=50|reservations=2|reserved_qty=8|allocations=3|allocated_qty=9|entries=4|pendings=7|missing_items=3'
 expect_status 1 'stock cambiado tras apply'
 calls | grep -Fq 'compose up -d --no-deps --no-recreate web' && fail 'reinició web con postchecks rojos'
 printf '%s' "$OUT" | grep -Fq "bash scripts/restore-data.sh '$TMP/backups/b.tar.gz'" || fail 'no imprime rollback tras postcheck rojo'
@@ -188,6 +188,13 @@ run CONFIRM_ORION_IDENTITY_REPAIR=apply-orion-identity-repair FAKE_CODES_APPLY_E
 expect_status 1 'repair-codes falló en apply'
 calls | grep -E 'repair-merges.*--apply' >/dev/null && fail 'siguió a merges tras fallar codes'
 calls | grep -Fq 'compose up -d --no-deps --no-recreate web' && fail 'reinició web tras un apply fallido'
+
+run CONFIRM_ORION_IDENTITY_REPAIR=apply-orion-identity-repair FAKE_MERGES_APPLY_EXIT=3
+expect_status 3 'grupos fallidos durante el apply de merges'
+calls | grep -Fq 'compose up -d --no-deps --no-recreate web' && fail 'reinició web tras grupos fallidos en apply'
+printf '%s' "$OUT" | grep -Fq "bash scripts/restore-data.sh '$TMP/backups/b.tar.gz'" || fail 'no imprime rollback tras grupos fallidos en apply'
+printf '%s' "$OUT" | grep -Fq 'fallaron durante apply' || fail 'no informa que hubo grupos fallidos durante apply'
+printf '%s' "$OUT" | grep -Fq 'No se escribió nada en este paso' && fail 'afirma que no se escribió nada tras un apply parcial'
 
 run CONFIRM_ORION_IDENTITY_REPAIR=apply-orion-identity-repair FAKE_CODES_DRY_EXIT=3
 expect_status 3 'apply con bloqueos en el dry-run previo'

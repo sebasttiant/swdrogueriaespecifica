@@ -287,8 +287,22 @@ solo después de una aprobación explícita del resultado en pruebas.**
   sobreviviente, libera los códigos de los perdedores, canoniza el
   sobreviviente, reasigna pendientes y faltantes abiertos y desactiva (no borra)
   los perdedores. Corre **siempre después** de `repair-codes`.
-- Un grupo con stock en **más de una copia** queda `bloqueado`: se informa y se
-  salta. **Nunca se mueve inventario.** Consolidarlo es una decisión humana.
+- El wrapper corre `repair-merges --consolidate-stock`: un grupo con stock en
+  **más de una copia** se consolida en el sobreviviente **sin crear ni borrar
+  lotes**. Cada `ProductBatch` conserva su `id` y su cantidad; solo cambia de
+  producto. Por eso las reservas (`pending_inventory_reservations`) y las
+  asignaciones (`inventory_allocations`) siguen apuntando al mismo lote, y las
+  `inventory_entries` de ese lote pasan al mismo producto.
+- Si el código de lote ya existe en el sobreviviente (en producción, los 59
+  casos son `SIN LOTE`), el lote movido se renombra de forma determinista a
+  `SIN LOTE [ORION-MERGE:<id del lote>]` para respetar
+  `UNIQUE(productId, batchCode)`. Los demás códigos no cambian.
+- Cada lote movido deja un asiento `inventory.batch.reassign` con producto y
+  código antes/después, cantidad y entradas actualizadas.
+- Un grupo con stock en el ledger canónico (`lots`) queda `bloqueado`: esta
+  reparación no reescribe ese ledger. (Medido en producción: 0 casos.)
+- Sin `--consolidate-stock` la herramienta mantiene el comportamiento anterior:
+  un grupo con stock en varias copias queda `bloqueado` y no se mueve nada.
 - Los códigos fuera de convención que solo difieren en mayúsculas
   (`Ori-8842a` / `ORI-8842A`) van a **revisión manual**: ninguna herramienta
   los agrupa, renombra ni fusiona.
@@ -300,7 +314,7 @@ solo después de una aprobación explícita del resultado en pruebas.**
 | --- | --- |
 | Responsable | `--actor` = SUPERADMIN existente, activo y no archivado. Se valida **también en dry-run**. |
 | Preflight | Antes de la primera escritura se predicen los choques con el índice único de `orionCode`, incluido el código canónico que ya ocupa un producto **inactivo**. Con un solo bloqueo, apply se niega **entero**, sin escribir. |
-| Confirmación | `--apply` solo no alcanza. Dentro del contenedor: `ORION_REPAIR_CONFIRM=apply-orion-code-normalization` (codes) o `apply-orion-conflict-merge` (merges). El wrapper los pasa con `docker compose run -e`, por invocación; nunca se guardan en el archivo de entorno ni en `docker-compose.yml`. |
+| Confirmación | `--apply` solo no alcanza. Dentro del contenedor: `ORION_REPAIR_CONFIRM=apply-orion-code-normalization` (codes) o `apply-orion-conflict-merge` (merges sin consolidación). Con `--consolidate-stock` la confirmación es otra, `apply-orion-stock-consolidation`; la vieja se rechaza. El wrapper los pasa con `docker compose run -e`, por invocación; nunca se guardan en el archivo de entorno ni en `docker-compose.yml`. |
 | Flujo | El wrapper exige `CONFIRM_ORION_IDENTITY_REPAIR=apply-orion-identity-repair` para `--apply`. |
 | Producción | Un host de producción exige además `ORION_REPAIR_PRODUCTION_APPROVED=approved-after-test-vps-validation`, incluso para el dry-run, porque detener web ya es una ventana de mantenimiento. |
 
@@ -311,7 +325,7 @@ Códigos de salida de `repair-codes` y `repair-merges`:
 | 0 | dry-run sin bloqueos, o apply terminado |
 | 1 | falla inesperada, o corte a mitad de apply |
 | 2 | uso inválido o guarda rechazada (actor, confirmación, argumentos) |
-| 3 | el preflight encontró bloqueos: el dry-run los lista y apply se niega sin escribir |
+| 3 | el preflight encontró bloqueos (el dry-run los lista y apply se niega sin escribir), o algún grupo cambió durante apply: su transacción hace rollback y el informe lo lista en `fallos durante apply` |
 
 `scripts/run-orion-identity-repair.sh` usa los mismos códigos. Cualquier
 precondición del entorno que falle (host, commit, backup, postcheck) sale con 1.
@@ -377,9 +391,10 @@ precondición del entorno que falle (host, commit, backup, postcheck) sale con 1
    ```
 
    Repite los dos dry-runs. Después aplica `repair-codes` y **luego**
-   `repair-merges`, y corre los postchecks: total de productos, stock legado
-   (`product_batches`), stock canónico (`lots`), pendientes y faltantes
-   **idénticos** a la foto previa. Con todo verde, reinicia web e imprime el
+   `repair-merges --consolidate-stock`, y corre los postchecks: total de
+   productos, filas y unidades de `product_batches`, stock canónico (`lots`),
+   filas y unidades de reservas y asignaciones, entradas, pendientes y
+   faltantes **idénticos** a la foto previa. Con todo verde, reinicia web e imprime el
    comando exacto de rollback.
 
    Si algo falla **después de empezar a escribir**, web queda **detenida** a
@@ -398,7 +413,10 @@ precondición del entorno que falle (host, commit, backup, postcheck) sale con 1
    - Para dos grupos fusionados: el sobreviviente tiene `A<número>`, conserva
      su stock y recibió los pendientes y faltantes abiertos. Los perdedores
      siguen existiendo con `active = false` y `orionCode = NULL`.
-   - Un grupo `bloqueado` por stock conserva sus copias y su stock **intactos**.
+   - En un grupo consolidado, la suma de `product_batches.quantity` del
+     sobreviviente es la suma previa de todas las copias, los perdedores quedan
+     con 0, y los `id` de lote, reservas y asignaciones son los mismos.
+   - Un grupo `bloqueado` conserva sus copias y su stock **intactos**.
    - Hay un asiento de auditoría por efecto, firmado por el `--actor`.
    - En la aplicación: capturar un pendiente con un número que estaba
      duplicado no vuelve a dar `ORION_CONFLICT`.

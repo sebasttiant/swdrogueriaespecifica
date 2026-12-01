@@ -41,6 +41,10 @@ export const AUDIT_ACTIONS = {
   // código de un producto a otro: acá el producto es el mismo y lo que cambia
   // es su código. Se separan porque responden preguntas distintas al auditar.
   SKU_ORION_FIX: "sku.orion.fix",
+  // Reasignación de un lote físico al producto sobreviviente durante la
+  // consolidación de identidades Orión. Conserva id y cantidad; si el código
+  // genérico colisiona, el asiento guarda también la grafía anterior y nueva.
+  INVENTORY_BATCH_REASSIGN: "inventory.batch.reassign",
   // Pendientes
   PENDING_CREATE: "pending.create",
   PENDING_IDENTITY_DEFERRED: "pending.identity.deferred",
