@@ -2,7 +2,7 @@ import type { Metadata } from "next";
 import Link from "next/link";
 
 import { PageHeader } from "@/app/_components/app-shell/page-header";
-import { can, seesAllPendings } from "@/lib/auth/permissions";
+import { can, seesAllPendings, seesCustomerIdentityOf } from "@/lib/auth/permissions";
 import { pendingViewerFor } from "@/features/pendientes/fulfillment-notice";
 import { requireCapability } from "@/lib/auth/require-role";
 import { Card, CardTitle } from "@/app/_components/ui/card";
@@ -66,10 +66,20 @@ export default async function PendientesPage({
   // consulta lee la columna y si la lista la pinta.
   const canManagePurchaseDeposit = can(session.user.role, "canManagePurchaseDeposit");
 
-  // Los avisos de llegada son SIEMPRE los propios: `listArrivalNotices` filtra
-  // por `createdById`, así que ver toda la cola no da derecho a ver los avisos
-  // de otro. Gerencia también carga pendientes, y esos avisos son suyos.
-  const arrivalNotices = await listArrivalNotices(session.user.id);
+  // Arrival notices go to the creator AND supervision (decision S2). The
+  // SESSION role travels so the first paint shows the same audience as the
+  // 15-second poll (`listArrivalNoticesAction`); reading the whole queue does
+  // not widen it — `arrivalNoticeAudienceFor` decides. Supervision receives
+  // other creators' rows, so customer identity is decided per row with each
+  // row's owner, and the owner id never reaches the client component.
+  const arrivalNotices = (
+    await listArrivalNotices(session.user.id, { role: session.user.role })
+  ).map(({ ownerId, ...notice }) => ({
+    ...notice,
+    customerName: seesCustomerIdentityOf(session.user.role, session.user.id, ownerId)
+      ? notice.customerName
+      : null,
+  }));
 
   const { cursor, scope: rawScope, view: rawView, ...rawAxes } = await searchParams;
 
@@ -126,9 +136,8 @@ export default async function PendientesPage({
       {/* Arriba del formulario a propósito: lo que ya llegó es acción
           pendiente sobre un cliente que está esperando, y eso pesa más que
           cargar un pedido nuevo. */}
-      {/* Los avisos son SIEMPRE propios (ver arriba), y la identidad de una
-          fila propia se ve: misma regla por fila que aplica el sondeo en
-          `listArrivalNoticesAction`. */}
+      {/* Customer identity was already minimized per row above, with the same
+          rule the poll applies in `listArrivalNoticesAction`. */}
       <ArrivalNoticesLive initialNotices={arrivalNotices} canViewCustomerIdentity />
 
       <Card className="space-y-4">

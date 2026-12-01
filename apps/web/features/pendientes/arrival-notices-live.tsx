@@ -1,14 +1,17 @@
 "use client";
 
+import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 
 import {
   listArrivalNoticesAction,
   type ArrivalNoticeView,
 } from "@/server/actions/arrival-notice.actions";
+import { Alert } from "@/app/_components/ui/alert";
 import type { ArrivalNotice } from "@/server/services/arrival-notice.service";
 
 import { ArrivalNotices } from "./arrival-notices";
+import { pendingReviewHref } from "./pending-anchor";
 
 // --------------------------------------------------------------------------
 // Mantiene los avisos al día mientras el vendedor mira la pantalla.
@@ -34,6 +37,59 @@ type Props = {
 
 function toNotice(view: ArrivalNoticeView): ArrivalNotice {
   return { ...view, noticedAt: new Date(view.noticedAt) };
+}
+
+// --------------------------------------------------------------------------
+// PHYSICAL arrival: "the box is in the store, not loaded into inventory yet".
+//
+// It is rendered apart from the availability notices on purpose. Those say
+// "you can invoice" and show ready quantities; this one cannot, and shown as
+// "Llegó una parte · 0 de 3 disponibles" it would make the seller promise the
+// customer something the system cannot fulfil yet. Once the entry is loaded the
+// server swaps it for the availability notice, so a pending is never in both.
+// --------------------------------------------------------------------------
+function WarehouseArrivalNotices({
+  notices,
+  canViewCustomerIdentity,
+}: {
+  notices: ArrivalNotice[];
+  canViewCustomerIdentity: boolean;
+}) {
+  if (notices.length === 0) return null;
+
+  return (
+    <section aria-labelledby="avisos-llegada-bodega" className="space-y-2">
+      <h2 id="avisos-llegada-bodega" className="text-sm font-semibold text-foreground">
+        Llegó a bodega ({notices.length})
+      </h2>
+      <ul className="space-y-2">
+        {notices.map((notice) => (
+          <li key={notice.pendingId}>
+            <Alert tone="neutral" role="status">
+              <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+                <div className="min-w-0">
+                  <span className="font-medium">{notice.productName}</span>
+                  {canViewCustomerIdentity && notice.customerName ? (
+                    <span> — {notice.customerName}</span>
+                  ) : null}
+                </div>
+                <Link
+                  prefetch={false}
+                  href={pendingReviewHref(notice.pendingId)}
+                  className="shrink-0 text-sm font-semibold underline underline-offset-2"
+                >
+                  Ver el pendiente
+                </Link>
+              </div>
+              <p className="mt-1 text-sm">
+                Ya está en la droguería, pero todavía no está cargado al inventario.
+              </p>
+            </Alert>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
 }
 
 export function ArrivalNoticesLive({
@@ -112,10 +168,19 @@ export function ArrivalNoticesLive({
     };
   }, []);
 
+  const atWarehouse = notices.filter((n) => n.availabilityStatus === "LLEGO_BODEGA");
+  const available = notices.filter((n) => n.availabilityStatus !== "LLEGO_BODEGA");
+
   return (
-    <ArrivalNotices
-      notices={notices}
-      canViewCustomerIdentity={canViewCustomerIdentity}
-    />
+    <>
+      <ArrivalNotices
+        notices={available}
+        canViewCustomerIdentity={canViewCustomerIdentity}
+      />
+      <WarehouseArrivalNotices
+        notices={atWarehouse}
+        canViewCustomerIdentity={canViewCustomerIdentity}
+      />
+    </>
   );
 }
