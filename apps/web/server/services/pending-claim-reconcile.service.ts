@@ -7,6 +7,7 @@ import {
   stockByProduct,
 } from "@/server/repositories/product-batch.repository";
 import { createMissingItem } from "@/server/repositories/missing-item.repository";
+import { enqueuePendingAvailabilityNotification } from "@/server/services/notification-outbox.service";
 import type { TransactionalAuditWriter } from "@/server/services/transactional-audit.service";
 
 // --------------------------------------------------------------------------
@@ -261,6 +262,18 @@ export async function reconcilePendingClaimsForProduct(
         availabilityStatus,
       },
     });
+
+    // Usually a clamp, but a pending invoiced without stock takes its target
+    // from `invoicedQuantity`, so the rebuild can RAISE it into DISPONIBLE_*.
+    // That is an availability transition like registration or an entry: same
+    // canonical notice, same transaction, deduped by the state reached. A
+    // clamp lowers what is ready and is never news, even if still available.
+    if (keepReady > pending.inventoryReadyQuantity && availabilityStatus !== "ESPERANDO") {
+      await enqueuePendingAvailabilityNotification(
+        { pendingId: pending.id, availabilityStatus },
+        tx,
+      );
+    }
 
     await upsertDeficitMissingItem(tx, {
       pendingId: pending.id,

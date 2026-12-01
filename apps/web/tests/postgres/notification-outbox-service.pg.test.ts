@@ -1,10 +1,13 @@
 import { randomUUID } from "node:crypto";
 
-import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 
 import { prisma } from "@/lib/db/prisma";
 import { listInboxNotifications } from "@/server/notifications/notification-inbox";
-import { enqueuePendingAvailabilityNotification } from "@/server/services/notification-outbox.service";
+import {
+  AGGREGATE_TYPE_PENDING,
+  enqueuePendingAvailabilityNotification,
+} from "@/server/services/notification-outbox.service";
 
 // El service es quien decide a quién avisar y cuál es la transición: deriva el
 // dueño del pendiente (createdBy) y la clave del estado alcanzado, nunca del
@@ -14,6 +17,7 @@ import { enqueuePendingAvailabilityNotification } from "@/server/services/notifi
 let productId = "";
 let ownerId = "";
 let otherOwnerId = "";
+let supervisorId = "";
 
 beforeAll(async () => {
   const product = await prisma.product.create({
@@ -30,13 +34,40 @@ beforeAll(async () => {
     data: { email: `otro-${randomUUID()}@test.local`, name: "Otro vendedor" },
   });
   otherOwnerId = otherOwner.id;
+
+  const supervisor = await prisma.user.create({
+    data: {
+      email: `supervisor-${randomUUID()}@test.local`,
+      name: "Supervisora",
+      role: "SUPERVISOR",
+    },
+  });
+  supervisorId = supervisor.id;
 });
 
 afterEach(async () => {
+  // By AGGREGATE, not only by the file's own recipients: an ownerless pending's
+  // notice is addressed to every active supervisor in the database, and those
+  // rows must not outlive the pendings they describe.
+  const pendingIds = (
+    await prisma.pending.findMany({ where: { productId }, select: { id: true } })
+  ).map((row) => row.id);
   await prisma.notificationOutbox.deleteMany({
-    where: { recipientId: { in: [ownerId, otherOwnerId] } },
+    where: {
+      OR: [
+        { recipientId: { in: [ownerId, otherOwnerId, supervisorId] } },
+        { aggregateType: AGGREGATE_TYPE_PENDING, aggregateId: { in: pendingIds } },
+      ],
+    },
   });
   await prisma.pending.deleteMany({ where: { productId } });
+});
+
+// Only the supervisor, which this file added for the ownerless contract; its
+// outbox rows are already gone (afterEach), so the recipient FK cannot block it.
+afterAll(async () => {
+  await prisma.notificationOutbox.deleteMany({ where: { recipientId: supervisorId } });
+  await prisma.user.deleteMany({ where: { id: supervisorId } });
 });
 
 /** Un pendiente del dueño, listo para notificar su disponibilidad. */
@@ -153,7 +184,7 @@ describe("enqueuePendingAvailabilityNotification", () => {
     expect(rows).toBe(0);
   });
 
-  it("no encola nada si el pendiente no tiene dueño", async () => {
+  it("sin dueño devuelve null y avisa a supervisión, no a los vendedores", async () => {
     const pending = await prisma.pending.create({
       data: {
         productId,
@@ -171,7 +202,17 @@ describe("enqueuePendingAvailabilityNotification", () => {
       availabilityStatus: "DISPONIBLE_PARCIAL",
     });
 
+    // No creator means no creator's event to return (S2: creator AND supervisors).
     expect(outbox).toBeNull();
+    const recipients = (
+      await prisma.notificationOutbox.findMany({
+        where: { aggregateId: pending.id },
+        select: { recipientId: true },
+      })
+    ).map((row) => row.recipientId);
+    expect(recipients).toContain(supervisorId);
+    expect(recipients).not.toContain(ownerId);
+    expect(recipients).not.toContain(otherOwnerId);
   });
 });
 

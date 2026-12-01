@@ -24,12 +24,15 @@ import {
 // parámetro sería una fuga —cualquiera pediría los avisos de cualquiera—, y la
 // forma más barata de que eso no pase es que el parámetro no exista.
 //
+// AUDIENCE (decision S2). The creator and supervision receive the notice. The
+// session ROLE travels to the service, which decides the audience with
+// `arrivalNoticeAudienceFor`; like the id, it never comes from the client.
+//
 // La identidad del cliente se decide ACÁ, no en la pantalla, con la regla por
 // fila de `seesCustomerIdentityOf`: se ve con `canViewCustomerIdentity` o si el
-// pendiente es propio. Estos avisos son SIEMPRE propios —la consulta filtra por
-// `createdById` de la sesión—, y por eso el dueño que se le pasa a la regla es
-// el propio destinatario. Esa garantía vive en `listArrivalNotices`: si algún
-// día la consulta dejara de filtrar por dueño, esta llamada tiene que cambiar.
+// pendiente es propio. Supervision receives notices of OTHER creators, so the
+// owner passed to the rule is each row's real owner, never the viewer. The
+// owner id itself is dropped before the payload leaves the server.
 // --------------------------------------------------------------------------
 
 /** Lo mínimo que la pantalla necesita. `noticedAt` va como epoch: cruza la
@@ -47,19 +50,16 @@ export async function listArrivalNoticesAction(): Promise<ArrivalNoticesResult> 
   if (!auth.ok) return { ok: false };
 
   try {
-    const notices = await listArrivalNotices(auth.session.user.id);
-    // Dueño de cada aviso: el destinatario, por construcción de la consulta.
-    const showsCustomer = seesCustomerIdentityOf(
-      auth.session.user.role,
-      auth.session.user.id,
-      auth.session.user.id,
-    );
+    const { id: viewerId, role } = auth.session.user;
+    const notices = await listArrivalNotices(viewerId, { role });
 
     return {
       ok: true,
-      notices: notices.map((notice) => ({
+      notices: notices.map(({ ownerId, ...notice }) => ({
         ...notice,
-        customerName: showsCustomer ? notice.customerName : null,
+        customerName: seesCustomerIdentityOf(role, viewerId, ownerId)
+          ? notice.customerName
+          : null,
         noticedAt: notice.noticedAt.getTime(),
       })),
     };

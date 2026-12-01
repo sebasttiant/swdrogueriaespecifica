@@ -11,6 +11,13 @@ import {
   listPendings,
 } from "@/server/repositories/pending.repository";
 import { deliverPending, invoicePending } from "@/server/services/pending.service";
+import { lockProductForEntry } from "@/server/repositories/product.repository";
+import { reconcilePendingClaimsForProduct } from "@/server/services/pending-claim-reconcile.service";
+import { recordAuditInTransaction } from "@/server/services/transactional-audit.service";
+import {
+  AGGREGATE_TYPE_PENDING,
+  NOTIFICATION_EVENT,
+} from "@/server/services/notification-outbox.service";
 
 // --------------------------------------------------------------------------
 // U5 — facturación excepcional sin stock, contra PostgreSQL real.
@@ -69,6 +76,12 @@ afterEach(async () => {
   const pendings = await prisma.pending.findMany({ where: { productId }, select: { id: true } });
   const ids = pendings.map((row) => row.id);
   await prisma.auditLog.deleteMany({ where: { entity: "Pending", entityId: { in: ids } } });
+  // A reconcile can enqueue an availability notice and open a deficit missing
+  // item; both reference rows this file deletes (users, pendings).
+  await prisma.notificationOutbox.deleteMany({
+    where: { aggregateType: AGGREGATE_TYPE_PENDING, aggregateId: { in: ids } },
+  });
+  await prisma.missingItem.deleteMany({ where: { originId: { in: ids } } });
   await prisma.pendingInventoryReservation.deleteMany({ where: { batchId } });
   await prisma.pendingDelivery.deleteMany({ where: { pending: { productId } } });
   await prisma.pending.deleteMany({ where: { productId } });
@@ -357,6 +370,78 @@ describe("la marca no cambia los otros caminos", () => {
 
     expect(await snapshot(id)).toEqual(before);
     expect(await exceptionAudits(id)).toHaveLength(0);
+  });
+});
+
+// --------------------------------------------------------------------------
+// T6: after an invoice without stock, `invoicedQuantity > inventoryReadyQuantity`
+// and the claim reconcile takes its target from what was invoiced. With units on
+// the shelf it RAISES the pending into DISPONIBLE_* — an availability transition
+// that used to happen silently. It must leave exactly one canonical notice, and
+// a second reconcile must not add another.
+// --------------------------------------------------------------------------
+describe("T6: a reconcile that raises an invoiced-without-stock pending notifies once", () => {
+  function reconcile() {
+    return prisma.$transaction(async (tx) => {
+      // Callers hold the product row FOR UPDATE (lock order products → batches → pendings).
+      await lockProductForEntry(tx, productId);
+      return reconcilePendingClaimsForProduct(tx, {
+        productId,
+        actorId: ownerId,
+        writeAudit: recordAuditInTransaction,
+        reason: "T6 regression: reconcile after invoice without stock",
+      });
+    });
+  }
+
+  function noticesOf(id: string) {
+    return prisma.notificationOutbox.findMany({
+      where: { aggregateType: AGGREGATE_TYPE_PENDING, aggregateId: id },
+    });
+  }
+
+  it("raises to partial with one notice for the creator, and a second run adds none", async () => {
+    const id = await seed({ quantity: 10, ready: 0 });
+    await expect(
+      invoicePending({
+        id,
+        actorId: ownerId,
+        scope: "own",
+        quantity: 4,
+        expectedInvoicedQuantity: 0,
+        allowWithoutStock: true,
+      }),
+    ).resolves.toEqual({ mode: "WITHOUT_STOCK" });
+    // The exception itself creates no stock and no notice.
+    expect(await noticesOf(id)).toHaveLength(0);
+
+    await reconcile();
+
+    const raised = await prisma.pending.findUniqueOrThrow({
+      where: { id },
+      select: { inventoryReadyQuantity: true, availabilityStatus: true },
+    });
+    expect(raised).toEqual({ inventoryReadyQuantity: 4, availabilityStatus: "DISPONIBLE_PARCIAL" });
+    const notices = await noticesOf(id);
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).toMatchObject({
+      recipientId: ownerId,
+      eventType: NOTIFICATION_EVENT.pendingAvailabilityPartial,
+      transitionKey: "DISPONIBLE_PARCIAL",
+    });
+
+    await reconcile();
+
+    expect(await noticesOf(id)).toHaveLength(1);
+  });
+
+  it("a reconcile that does not raise anything leaves no notice", async () => {
+    const id = await seed({ quantity: 10, ready: 3 });
+
+    await reconcile();
+
+    expect((await snapshot(id)).inventoryReadyQuantity).toBe(3);
+    expect(await noticesOf(id)).toHaveLength(0);
   });
 });
 

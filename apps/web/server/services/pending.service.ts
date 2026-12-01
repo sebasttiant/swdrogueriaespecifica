@@ -74,6 +74,7 @@ import {
   lockReservedQuantityForPending,
 } from "@/server/repositories/product-batch.repository";
 import { prisma } from "@/lib/db/prisma";
+import { enqueuePendingAvailabilityNotification } from "@/server/services/notification-outbox.service";
 import { AUDIT_ACTIONS, AUDIT_MODULES } from "@/lib/constants/audit";
 import {
   recordAuditInTransaction,
@@ -674,19 +675,30 @@ function createPendingRegistration(
       requestedQuantity: data.quantity,
       now: new Date(),
     });
+    const availabilityStatus =
+      inventoryReadyQuantity === 0
+        ? "ESPERANDO"
+        : inventoryReadyQuantity === data.quantity
+          ? "DISPONIBLE_COMPLETO"
+          : "DISPONIBLE_PARCIAL";
     await tx.pending.update({
       where: { id: pending.id },
       data: {
         inventoryReadyQuantity,
         reservedInventoryQuantity: inventoryReadyQuantity,
-        availabilityStatus:
-          inventoryReadyQuantity === 0
-            ? "ESPERANDO"
-            : inventoryReadyQuantity === data.quantity
-              ? "DISPONIBLE_COMPLETO"
-              : "DISPONIBLE_PARCIAL",
+        availabilityStatus,
       },
     });
+    // Born available: this IS the availability transition, so it gets the same
+    // canonical notice an inventory entry emits later. Without it, a pending
+    // covered by shelf stock at capture never told anyone it could be invoiced.
+    // Same transaction: if the registration rolls back, so does the notice.
+    if (availabilityStatus !== "ESPERANDO") {
+      await enqueuePendingAvailabilityNotification(
+        { pendingId: pending.id, availabilityStatus },
+        tx,
+      );
+    }
 
     // Lectura dentro de la misma transacción para que el déficit sea coherente.
     const missingQuantity = computeMissingQuantity(data.quantity, inventoryReadyQuantity);
@@ -1718,15 +1730,27 @@ async function reclaimPendingStock(
     now: input.now,
   });
   const ready = input.deliveredQuantity + reserved;
+  const availabilityStatus =
+    ready === 0 ? "ESPERANDO" : ready >= input.quantity ? "DISPONIBLE_COMPLETO" : "DISPONIBLE_PARCIAL";
   await tx.pending.update({
     where: { id: input.pendingId },
     data: {
       inventoryReadyQuantity: ready,
       reservedInventoryQuantity: reserved,
-      availabilityStatus:
-        ready === 0 ? "ESPERANDO" : ready >= input.quantity ? "DISPONIBLE_COMPLETO" : "DISPONIBLE_PARCIAL",
+      availabilityStatus,
     },
   });
+  // A rebuilt claim that leaves the pending available IS an availability
+  // transition, exactly like registration and inventory entry: same canonical
+  // notice, same transaction. The transition key is the state reached, so a
+  // repeated correction that lands on the same state reuses the stored event
+  // instead of creating a second one.
+  if (availabilityStatus !== "ESPERANDO") {
+    await enqueuePendingAvailabilityNotification(
+      { pendingId: input.pendingId, availabilityStatus },
+      tx,
+    );
+  }
 
   const deficit = computeMissingQuantity(input.quantity, ready);
   const open = await tx.missingItem.findFirst({

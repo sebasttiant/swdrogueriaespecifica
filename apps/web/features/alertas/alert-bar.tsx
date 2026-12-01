@@ -13,6 +13,7 @@ import {
   vencimientosHref,
 } from "@/features/vencimientos/expiry-tier";
 import { cn } from "@/lib/utils/cn";
+import { can } from "@/lib/auth/permissions";
 import { countArrivalNotices } from "@/server/services/arrival-notice.service";
 import { getOperationalAlertsCached } from "@/server/services/operational-alerts.service";
 
@@ -259,17 +260,28 @@ function OperationalAlertContent({
 // Una sola línea y un enlace: en móvil no necesita colapsarse porque no hay
 // nada que colapsar.
 // --------------------------------------------------------------------------
-function ArrivalNoticeAlert({ total }: { total: number }) {
+// Supervision is told about every creator's arrivals (decision S2), so its copy
+// cannot call them "yours". The creator keeps the personal wording.
+function arrivalCopy(total: number, supervised: boolean): string {
+  if (supervised) {
+    return total === 1 ? "Llegó 1 pedido" : `Llegaron ${total} pedidos`;
+  }
+  return total === 1 ? "Llegó 1 pedido tuyo" : `Llegaron ${total} pedidos tuyos`;
+}
+
+function ArrivalNoticeAlert({
+  total,
+  supervised,
+}: {
+  total: number;
+  supervised: boolean;
+}) {
   if (total === 0) return null;
 
   return (
     <Alert tone="success" role="status" className="shadow-sm">
       <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
-        <span className="text-sm font-semibold">
-          {total === 1
-            ? "Llegó 1 pedido tuyo"
-            : `Llegaron ${total} pedidos tuyos`}
-        </span>
+        <span className="text-sm font-semibold">{arrivalCopy(total, supervised)}</span>
         {/* A Revisión de pendientes, no a la pantalla de captura: quien
             recibe este aviso tiene que ACTUAR sobre un pedido que ya existe
             —facturarlo, contactar al cliente—, no cargar uno nuevo. */}
@@ -296,13 +308,22 @@ export async function AlertBar({ userId, role }: AlertBarProps) {
   // completo, y eso deja la barra sin forma de probarse.
   let arrivalCount = 0;
   try {
-    arrivalCount = await countArrivalNotices(userId);
+    // The SESSION role goes along so the service can widen the audience for
+    // supervision; the count and `/pendientes` share one predicate.
+    arrivalCount = await countArrivalNotices(userId, { role });
   } catch (error) {
     // Un contador caído no puede impedirle a nadie registrar un pendiente, ni
     // llevarse puesto el aviso operativo.
     console.error("[alertas] No se pudo contar los avisos de llegada:", error);
   }
-  const arrival = <ArrivalNoticeAlert total={arrivalCount} />;
+  const arrival = (
+    <ArrivalNoticeAlert
+      total={arrivalCount}
+      // Same axis as `arrivalNoticeAudienceFor` in the service: supervision
+      // OPERATES the whole queue; reading it is not enough.
+      supervised={can(role, "canManageAllPendings")}
+    />
+  );
 
   // Mismo criterio que el aviso de gerencia: si la consulta falla, no se
   // muestra ESE aviso y la pantalla sigue funcionando. Un contador caído no
