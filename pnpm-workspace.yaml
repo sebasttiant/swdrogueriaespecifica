@@ -36,6 +36,11 @@ packages:
 #     ReDoS en Schema.TemplateLiteral). Entra vía prisma / @prisma/client >
 #     @prisma/config. Parche desde 3.22.1; se fija 3.22.4 (publicada
 #     2026-10-22, madura). 3.22.5 (2026-11-19) aún no cumple minimumReleaseAge.
+#   cross-spawn >=7.0.0 <7.1.0 -> GHSA-ghv9-86vm-4v8m (CRITICAL, inyección de
+#     comandos al lanzar archivos batch en Windows). Entra vía eslint, prisma
+#     y otras herramientas (29 rutas). Parche desde 7.1.0; se fija 7.1.2
+#     (publicada 2026-11-29). Ninguna versión corregida cumple todavía
+#     minimumReleaseAge: ver la excepción exacta en minimumReleaseAgeExclude.
 overrides:
   "uuid@<11.1.1": "^11.1.1"
   "brace-expansion@<1.1.21": "1.1.21"
@@ -52,6 +57,7 @@ overrides:
   "vite@>=8.2.0 <8.2.4": "8.2.4"
   "undici@>=8.0.0 <8.12.2": "8.12.2"
   "effect@<=3.22.0": "3.22.4"
+  "cross-spawn@>=7.0.0 <7.1.0": "7.1.2"
 
 # Advisories SIN parche disponible. Se excluyen de `pnpm audit` de a uno, nunca
 # bajando `--audit-level`: bajar el umbral apaga el escáner entero y oculta los
@@ -105,7 +111,12 @@ minimumReleaseAge: 10080
 # menos de 7 días. Cada entrada es una versión EXACTA, así que la política sigue
 # aplicando a todo lo demás. Retirarlas cuando cumplan 7 días (la más nueva,
 # zod@4.6.5, cumple el 21/09/2026).
+# EXCEPCIÓN decidida por el responsable del proyecto (01/12/2026):
+# cross-spawn@7.1.2 corrige GHSA-ghv9-86vm-4v8m (CRITICAL) y todas las versiones
+# corregidas tienen menos de 7 días. Retirarla el 06/12/2026, cuando 7.1.2
+# cumple 7 días; el override queda igual.
 minimumReleaseAgeExclude:
+  - cross-spawn@7.1.2
   - eslint-config-next@16.3.5
   - lucide-react@1.46.0
   - next@16.3.5
