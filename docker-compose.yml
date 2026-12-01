@@ -99,7 +99,10 @@ services:
       - drogueria
 
   # Renombra códigos de Orión a la forma canónica (A + número). Dry-run por
-  # defecto. NO fusiona filas duplicadas — eso sigue en `repair-merges`.
+  # defecto. NO fusiona filas duplicadas — eso sigue en `repair-merges`, que
+  # corre DESPUÉS. `--apply` exige además la confirmación exacta por
+  # invocación (`docker compose run -e ...`), nunca desde `environment:`.
+  # Flujo guiado: scripts/run-orion-identity-repair.sh.
   repair-codes:
     build:
       context: .
@@ -118,6 +121,7 @@ services:
 
   # WINDOW 3: fusiona filas con el mismo número de Orión escrito distinto.
   # Dry-run por defecto. Bloquea grupos donde más de una copia tiene stock.
+  # Corre DESPUÉS de `repair-codes`, con las mismas guardas.
   repair-merges:
     build:
       context: .
