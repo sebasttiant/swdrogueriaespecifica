@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // Mock del cliente Prisma: NO tocamos DB real. `$transaction` corre el callback
 // con un `tx` falso y re-propaga si falla, igual que la transacción interactiva
@@ -14,6 +14,9 @@ const { prismaMock, tx } = vi.hoisted(() => {
       updateMany: vi.fn(),
     },
     pendingDelivery: { create: vi.fn(), findUnique: vi.fn() },
+    // Real `enqueuePendingAvailabilityNotification` runs against this tx: the
+    // notice must be written in the SAME transaction that made the pending ready.
+    notificationOutbox: { findUnique: vi.fn(), create: vi.fn() },
     missingItem: { create: vi.fn(), updateMany: vi.fn(), findFirst: vi.fn(), update: vi.fn() },
     pendingInventoryReservation: { findMany: vi.fn(), upsert: vi.fn(), deleteMany: vi.fn(), delete: vi.fn(), update: vi.fn(), groupBy: vi.fn() },
     productBatch: { aggregate: vi.fn(), update: vi.fn(), updateMany: vi.fn() },
@@ -481,6 +484,132 @@ describe("registerPending", () => {
       expect(replay).toMatchObject({ replayed: true, pending: { id: "pend_s" } });
       expect(tx.pending.create).not.toHaveBeenCalled();
     });
+  });
+});
+
+// --------------------------------------------------------------------------
+// A pending that is born with stock already reserved is AVAILABLE from its
+// first second. Production evidence (L2): those pendings never got an
+// availability event, so neither the creator nor supervision was ever told the
+// order could be invoiced. The canonical notice is the same one an inventory
+// entry emits later, written in the registration transaction.
+// --------------------------------------------------------------------------
+describe("registerPending · availability notice at creation", () => {
+  beforeEach(() => {
+    // Fresh attempt: no pending owns this idempotency key yet.
+    prismaMock.pending.findUnique.mockResolvedValue(null);
+    tx.pending.findUnique.mockReset();
+    tx.notificationOutbox.findUnique.mockResolvedValue(null);
+    tx.notificationOutbox.create.mockImplementation(({ data }) =>
+      Promise.resolve({ id: "outbox-1", ...data }),
+    );
+  });
+
+  // Owner reads must not leak into the suites that follow.
+  afterEach(() => tx.pending.findUnique.mockReset());
+
+  function pendingCreatedBy(id: string, createdById: string | null) {
+    tx.pending.create.mockResolvedValue({ id });
+    // The outbox service reads the owner from the aggregate, never from the caller.
+    tx.pending.findUnique.mockResolvedValue({ id, createdById });
+  }
+
+  it("fully covered at creation enqueues the full availability notice for the creator", async () => {
+    pendingCreatedBy("pend_ready", "user_1");
+    mockStock(10);
+
+    await registerPending(baseInput);
+
+    expect(tx.notificationOutbox.create).toHaveBeenCalledTimes(1);
+    expect(tx.notificationOutbox.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        recipientId: "user_1",
+        eventType: "pending.availability.full",
+        aggregateType: "Pending",
+        aggregateId: "pend_ready",
+        transitionKey: "DISPONIBLE_COMPLETO",
+      }),
+    });
+    // Same transaction as the registration, never the global client.
+    expect(prismaMock.$transaction).toHaveBeenCalledTimes(1);
+  });
+
+  it("partially covered at creation enqueues the partial availability notice", async () => {
+    pendingCreatedBy("pend_partial", "user_1");
+    tx.missingItem.create.mockResolvedValue({ id: "miss_p", quantity: 3 });
+    mockStock(2);
+
+    await registerPending(baseInput);
+
+    expect(tx.notificationOutbox.create).toHaveBeenCalledTimes(1);
+    expect(tx.notificationOutbox.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        eventType: "pending.availability.partial",
+        transitionKey: "DISPONIBLE_PARCIAL",
+        aggregateId: "pend_partial",
+      }),
+    });
+  });
+
+  it("a ready pending without a creator registers fine and enqueues nothing", async () => {
+    pendingCreatedBy("pend_orphan", null);
+    mockStock(10);
+
+    const result = await registerPending({ ...baseInput, createdById: undefined });
+
+    expect(result.pending.id).toBe("pend_orphan");
+    expect(tx.notificationOutbox.create).not.toHaveBeenCalled();
+  });
+
+  it("no stock at creation means no availability notice", async () => {
+    pendingCreatedBy("pend_waiting", "user_1");
+    tx.missingItem.create.mockResolvedValue({ id: "miss_w", quantity: 5 });
+    mockStock(0);
+
+    await registerPending(baseInput);
+
+    expect(tx.notificationOutbox.create).not.toHaveBeenCalled();
+  });
+
+  it("a retried registration replays without enqueueing a second notice", async () => {
+    prismaMock.pending.findUnique.mockResolvedValue({
+      id: "pend_ready",
+      quantity: 5,
+      inventoryReadyQuantity: 5,
+      requestFingerprint: JSON.stringify({
+        productId: "prod_1", manual: null, quantity: 5,
+        promisedAt: "2026-06-09T14:30:00.000Z", customerName: null,
+        customerPhone: null, customerAddress: null, note: null, zone: null,
+        totalAmount: null, paidAmount: 0, createdById: "user_1",
+      }),
+    });
+    prismaMock.missingItem.findFirst.mockResolvedValue(null);
+
+    const result = await registerPending(baseInput);
+
+    expect(result.replayed).toBe(true);
+    expect(tx.notificationOutbox.create).not.toHaveBeenCalled();
+  });
+
+  it("a notice already enqueued for the same transition is reused, not duplicated", async () => {
+    pendingCreatedBy("pend_ready", "user_1");
+    mockStock(10);
+    // The stored fingerprint matches the canonical one, so this is a replay.
+    const { fingerprintOf } = await import(
+      "@/server/repositories/notification-outbox.repository"
+    );
+    tx.notificationOutbox.findUnique.mockResolvedValue({
+      id: "outbox-existing",
+      fingerprint: fingerprintOf("pending.availability.full", {
+        pendingId: "pend_ready",
+        availabilityStatus: "DISPONIBLE_COMPLETO",
+      }),
+    });
+
+    await registerPending(baseInput);
+
+    expect(tx.notificationOutbox.findUnique).toHaveBeenCalledTimes(1);
+    expect(tx.notificationOutbox.create).not.toHaveBeenCalled();
   });
 });
 

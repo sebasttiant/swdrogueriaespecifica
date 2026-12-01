@@ -74,6 +74,7 @@ import {
   lockReservedQuantityForPending,
 } from "@/server/repositories/product-batch.repository";
 import { prisma } from "@/lib/db/prisma";
+import { enqueuePendingAvailabilityNotification } from "@/server/services/notification-outbox.service";
 import { AUDIT_ACTIONS, AUDIT_MODULES } from "@/lib/constants/audit";
 import {
   recordAuditInTransaction,
@@ -674,19 +675,30 @@ function createPendingRegistration(
       requestedQuantity: data.quantity,
       now: new Date(),
     });
+    const availabilityStatus =
+      inventoryReadyQuantity === 0
+        ? "ESPERANDO"
+        : inventoryReadyQuantity === data.quantity
+          ? "DISPONIBLE_COMPLETO"
+          : "DISPONIBLE_PARCIAL";
     await tx.pending.update({
       where: { id: pending.id },
       data: {
         inventoryReadyQuantity,
         reservedInventoryQuantity: inventoryReadyQuantity,
-        availabilityStatus:
-          inventoryReadyQuantity === 0
-            ? "ESPERANDO"
-            : inventoryReadyQuantity === data.quantity
-              ? "DISPONIBLE_COMPLETO"
-              : "DISPONIBLE_PARCIAL",
+        availabilityStatus,
       },
     });
+    // Born available: this IS the availability transition, so it gets the same
+    // canonical notice an inventory entry emits later. Without it, a pending
+    // covered by shelf stock at capture never told anyone it could be invoiced.
+    // Same transaction: if the registration rolls back, so does the notice.
+    if (availabilityStatus !== "ESPERANDO") {
+      await enqueuePendingAvailabilityNotification(
+        { pendingId: pending.id, availabilityStatus },
+        tx,
+      );
+    }
 
     // Lectura dentro de la misma transacción para que el déficit sea coherente.
     const missingQuantity = computeMissingQuantity(data.quantity, inventoryReadyQuantity);

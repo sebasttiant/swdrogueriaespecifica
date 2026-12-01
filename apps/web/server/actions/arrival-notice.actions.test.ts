@@ -4,7 +4,15 @@ const mocks = vi.hoisted(() => ({
   checkCapability: vi.fn(),
   listArrivalNotices: vi.fn(),
   revalidatePath: vi.fn(),
+  seesCustomerIdentityOf: vi.fn(),
 }));
+
+// Real rule, observed: the action must ask it per row, with the row's owner.
+vi.mock("@/lib/auth/permissions", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/auth/permissions")>();
+  mocks.seesCustomerIdentityOf.mockImplementation(actual.seesCustomerIdentityOf);
+  return { ...actual, seesCustomerIdentityOf: mocks.seesCustomerIdentityOf };
+});
 
 // Se mockea para PROBAR que no se llama: es una lectura, y revalidar desde acá
 // multiplicaría el trabajo por cada vendedor que tenga la pantalla abierta.
@@ -34,6 +42,7 @@ const aviso = {
   availabilityStatus: "DISPONIBLE_COMPLETO" as const,
   customerName: "Doña Marta",
   noticedAt: new Date("2026-08-28T12:00:00.000Z"),
+  ownerId: "vendedor-1",
 };
 
 function sesion(role: string, id = "vendedor-1") {
@@ -52,7 +61,7 @@ describe("listArrivalNoticesAction · aislamiento", () => {
 
     await listArrivalNoticesAction();
 
-    expect(mocks.listArrivalNotices).toHaveBeenCalledWith("vendedor-1");
+    expect(mocks.listArrivalNotices).toHaveBeenCalledWith("vendedor-1", { role: "OPERADOR" });
   });
 
   it("ignora cualquier argumento que el cliente intente pasar", async () => {
@@ -64,8 +73,8 @@ describe("listArrivalNoticesAction · aislamiento", () => {
       "vendedor-2",
     );
 
-    expect(mocks.listArrivalNotices).toHaveBeenCalledWith("vendedor-1");
-    expect(mocks.listArrivalNotices).not.toHaveBeenCalledWith("vendedor-2");
+    expect(mocks.listArrivalNotices).toHaveBeenCalledWith("vendedor-1", { role: "OPERADOR" });
+    expect(mocks.listArrivalNotices.mock.calls.flat()).not.toContain("vendedor-2");
   });
 
   it("rechaza sin sesión válida y no consulta nada", async () => {
@@ -139,23 +148,86 @@ describe("listArrivalNoticesAction · un vendedor no ve lo del otro", () => {
   it("cada sesión consulta con SU id", async () => {
     mocks.checkCapability.mockResolvedValue(sesion("OPERADOR", "vendedor-A"));
     await listArrivalNoticesAction();
-    expect(mocks.listArrivalNotices).toHaveBeenLastCalledWith("vendedor-A");
+    expect(mocks.listArrivalNotices).toHaveBeenLastCalledWith("vendedor-A", { role: "OPERADOR" });
 
     mocks.checkCapability.mockResolvedValue(sesion("OPERADOR", "vendedor-B"));
     await listArrivalNoticesAction();
-    expect(mocks.listArrivalNotices).toHaveBeenLastCalledWith("vendedor-B");
+    expect(mocks.listArrivalNotices).toHaveBeenLastCalledWith("vendedor-B", { role: "OPERADOR" });
   });
 
-  // Ver la cola global es un eje de LECTURA de pendientes; el aviso de llegada
-  // es personal —le dice a alguien que llame a SU cliente— y no se hereda por
-  // tener más permisos.
-  it("ni siquiera un ADMIN hereda los avisos de un vendedor", async () => {
-    mocks.checkCapability.mockResolvedValue(sesion("ADMIN", "admin-1"));
+  // Decision S2 ("creator and supervisors") replaced the old "personal only"
+  // rule. Who counts as supervision is decided by the service from the SESSION
+  // role; the action only forwards it and never takes it from the client.
+  it.each(["SUPERVISOR", "ADMIN"] as const)(
+    "%s queries with its own session id and role, so the service widens it",
+    async (role) => {
+      mocks.checkCapability.mockResolvedValue(sesion(role, "sup-1"));
+
+      await listArrivalNoticesAction();
+
+      expect(mocks.listArrivalNotices).toHaveBeenCalledWith("sup-1", { role });
+    },
+  );
+
+  it("a client cannot smuggle a role: the session role wins", async () => {
+    mocks.checkCapability.mockResolvedValue(sesion("OPERADOR", "vendedor-1"));
+
+    await (listArrivalNoticesAction as unknown as (r: unknown) => Promise<unknown>)({
+      role: "SUPERVISOR",
+    });
+
+    expect(mocks.listArrivalNotices).toHaveBeenCalledWith("vendedor-1", { role: "OPERADOR" });
+  });
+});
+
+describe("listArrivalNoticesAction · supervision sees other creators' notices", () => {
+  const foreign = {
+    ...aviso,
+    pendingId: "pend-2",
+    ownerId: "vendedor-2",
+    availabilityStatus: "LLEGO_BODEGA" as const,
+    readyQuantity: 0,
+    customerName: "Don Pedro",
+  };
+
+  it("decides customer identity per row, with the row's owner", async () => {
+    mocks.checkCapability.mockResolvedValue(sesion("SUPERVISOR", "sup-1"));
+    mocks.listArrivalNotices.mockResolvedValue([aviso, foreign]);
 
     await listArrivalNoticesAction();
 
-    expect(mocks.listArrivalNotices).toHaveBeenCalledWith("admin-1");
-    expect(mocks.listArrivalNotices).not.toHaveBeenCalledWith("vendedor-1");
+    expect(mocks.seesCustomerIdentityOf).toHaveBeenCalledWith("SUPERVISOR", "sup-1", "vendedor-1");
+    expect(mocks.seesCustomerIdentityOf).toHaveBeenCalledWith("SUPERVISOR", "sup-1", "vendedor-2");
+  });
+
+  it("hides the customer of a foreign row when the rule says no", async () => {
+    mocks.checkCapability.mockResolvedValue(sesion("SUPERVISOR", "sup-1"));
+    mocks.listArrivalNotices.mockResolvedValue([aviso, foreign]);
+    mocks.seesCustomerIdentityOf.mockImplementationOnce(() => true).mockImplementationOnce(() => false);
+
+    const result = await listArrivalNoticesAction();
+
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.notices.map((n) => n.customerName)).toEqual(["Doña Marta", null]);
+    }
+  });
+
+  it("passes the warehouse-arrival notice through and never ships the owner id", async () => {
+    mocks.checkCapability.mockResolvedValue(sesion("SUPERVISOR", "sup-1"));
+    mocks.listArrivalNotices.mockResolvedValue([foreign]);
+
+    const result = await listArrivalNoticesAction();
+
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.notices[0]).toMatchObject({
+        pendingId: "pend-2",
+        availabilityStatus: "LLEGO_BODEGA",
+        readyQuantity: 0,
+      });
+      expect(result.notices[0]).not.toHaveProperty("ownerId");
+    }
   });
 });
 
