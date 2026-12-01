@@ -15,6 +15,7 @@ const mocks = vi.hoisted(() => ({
   revalidatePath: vi.fn(),
   linkOrionCodeAtCapture: vi.fn(),
   linkOrionCode: vi.fn(),
+  findOrionIdentityHolder: vi.fn(),
   findProductById: vi.fn(),
   findOrCreateLaboratory: vi.fn(),
   getProducts: vi.fn(),
@@ -76,6 +77,7 @@ vi.mock("@/server/services/pending.service", () => ({
 vi.mock("@/server/services/sku-onboarding.service", () => ({
   linkOrionCodeAtCapture: mocks.linkOrionCodeAtCapture,
   linkOrionCode: mocks.linkOrionCode,
+  findOrionIdentityHolder: mocks.findOrionIdentityHolder,
 }));
 vi.mock("@/server/repositories/product.repository", () => ({
   findProductById: mocks.findProductById,
@@ -155,6 +157,8 @@ beforeEach(() => {
     laboratory: { id: "lab-1", name: "Lab Test", searchKey: "lab test" },
   });
   mocks.getProducts.mockResolvedValue({ items: [], nextCursor: null });
+  // By default the Orion number of a manual capture is free.
+  mocks.findOrionIdentityHolder.mockResolvedValue(null);
 });
 
 // El formulario tiene dos modos EXCLUYENTES y cada uno postea campos distintos:
