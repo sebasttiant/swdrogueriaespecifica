@@ -24,16 +24,20 @@
 # foto previa. Con todo verde reinicia web; si algo falla DESPUÉS de empezar a
 # escribir, web queda detenida y se imprime el comando de rollback exacto.
 #
-# Nunca invoca la reconciliación de reclamos de pendientes (ese servicio queda
-# fuera de este flujo, a propósito) y nunca mueve inventario: los grupos con
-# stock en varias copias los salta `repair-merges`.
+# Nunca invoca la reconciliación de reclamos de pendientes. La consolidación
+# mueve cada ProductBatch conservando id y cantidad; por eso reservas y
+# asignaciones siguen apuntando al mismo lote. Un `SIN LOTE` repetido recibe un
+# sufijo determinista antes de cambiar de producto.
 #
 # Códigos de salida:
 #   0  dry-run limpio, o apply aplicado con postchecks verdes
 #   1  precondición del entorno incumplida o falla (host, commit, backup,
 #      herramienta, postcheck)
 #   2  uso inválido o guarda de confirmación/aprobación faltante
-#   3  el preflight de una herramienta encontró bloqueos; no se escribió nada
+#   3  el preflight de una herramienta encontró bloqueos (no se escribió
+#      nada), o el APPLY de merges informó grupos fallidos: los grupos
+#      anteriores pueden haber quedado escritos, web queda detenida y se
+#      imprime el rollback
 # ==========================================================================
 set -Eeuo pipefail
 
@@ -57,7 +61,7 @@ readonly PRODUCTION_APPROVAL="approved-after-test-vps-validation"
 # orion-code-normalization.service.ts). Viajan con `docker compose run -e`, por
 # invocación: nunca desde el .env ni desde `environment:` de compose.
 readonly CODES_CONFIRMATION="apply-orion-code-normalization"
-readonly MERGES_CONFIRMATION="apply-orion-conflict-merge"
+readonly MERGES_CONFIRMATION="apply-orion-stock-consolidation"
 
 WEB_STOPPED=0
 WRITES_STARTED=0
@@ -138,8 +142,14 @@ snapshot() {
   docker compose exec -T "$DB_SERVICE" sh -lc \
     'psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tA' <<'SQL'
 SELECT 'products=' || (SELECT count(*) FROM products)
+    || '|batch_rows=' || (SELECT count(*) FROM product_batches)
     || '|batch_qty=' || (SELECT COALESCE(SUM(quantity), 0) FROM product_batches)
     || '|lot_on_hand=' || (SELECT COALESCE(SUM("onHand"), 0) FROM lots)
+    || '|reservations=' || (SELECT count(*) FROM pending_inventory_reservations)
+    || '|reserved_qty=' || (SELECT COALESCE(SUM(quantity), 0) FROM pending_inventory_reservations)
+    || '|allocations=' || (SELECT count(*) FROM inventory_allocations)
+    || '|allocated_qty=' || (SELECT COALESCE(SUM(quantity), 0) FROM inventory_allocations)
+    || '|entries=' || (SELECT count(*) FROM inventory_entries)
     || '|pendings=' || (SELECT count(*) FROM pendings)
     || '|missing_items=' || (SELECT count(*) FROM missing_items);
 SQL
@@ -156,7 +166,16 @@ run_tool() {
   docker compose run --rm --no-deps "$@" || code=$?
   case "$code" in
   0) ;;
-  3) die 3 "$label: el preflight encontró bloqueos (listados arriba). No se escribió nada en este paso." ;;
+  3)
+    # En el apply de merges, 3 significa que uno o más grupos fallaron en SU
+    # transacción: los grupos anteriores ya pueden estar confirmados. No es
+    # "no se escribió nada"; on_exit deja web detenida e imprime el rollback.
+    if [[ "$label" == "APPLY $MERGES_SERVICE" ]]; then
+      die 3 "$label: uno o más grupos fallaron durante apply (listados arriba). Los grupos" \
+        "anteriores pueden haber quedado escritos; '$WEB_SERVICE' queda detenida. Usá el rollback impreso."
+    fi
+    die 3 "$label: el preflight encontró bloqueos (listados arriba). No se escribió nada en este paso."
+    ;;
   *) die 1 "$label terminó con código $code." ;;
   esac
 }
@@ -227,14 +246,14 @@ BEFORE="$(snapshot)" || die 1 "no se pudo tomar la foto previa de la base."
 echo "    foto previa: $BEFORE"
 
 run_tool "Dry-run $CODES_SERVICE" "$CODES_SERVICE" "--actor=$ACTOR"
-run_tool "Dry-run $MERGES_SERVICE" "$MERGES_SERVICE" "--actor=$ACTOR"
+run_tool "Dry-run $MERGES_SERVICE" "$MERGES_SERVICE" "--actor=$ACTOR" --consolidate-stock
 
 if [[ "$MODE" == "--apply" ]]; then
   WRITES_STARTED=1
   run_tool "APPLY $CODES_SERVICE" -e "ORION_REPAIR_CONFIRM=$CODES_CONFIRMATION" \
     "$CODES_SERVICE" "--actor=$ACTOR" --apply
   run_tool "APPLY $MERGES_SERVICE" -e "ORION_REPAIR_CONFIRM=$MERGES_CONFIRMATION" \
-    "$MERGES_SERVICE" "--actor=$ACTOR" --apply
+    "$MERGES_SERVICE" "--actor=$ACTOR" --consolidate-stock --apply
 fi
 
 AFTER="$(snapshot)" || die 1 "no se pudo tomar la foto posterior de la base."
@@ -243,8 +262,8 @@ echo "==> Postchecks"
 echo "    antes:   $BEFORE"
 echo "    después: $AFTER"
 [[ -n "$BEFORE" && "$BEFORE" == "$AFTER" ]] ||
-  die 1 "conteos o stock CAMBIARON. La reparación no mueve inventario ni borra filas."
-echo "    ✓ Productos, stock legado, stock canónico, pendientes y faltantes sin cambios."
+  die 1 "conteos o stock CAMBIARON. La reparación reasigna lotes entre productos pero no cambia filas ni unidades totales."
+echo "    ✓ Filas/unidades de lotes, reservas, asignaciones, entradas, pendientes y faltantes sin cambios."
 
 echo ""
 echo "==> Reiniciando '$WEB_SERVICE'..."
