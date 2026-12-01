@@ -1,52 +1,50 @@
 /**
  * Lleva los códigos de Orión ya cargados a su forma canónica — DRY-RUN POR
- * DEFECTO.
+ * DEFECTO. Corre ANTES de `repair-merges`.
  *
  *   docker compose run --rm --no-deps repair-codes --actor=<user id>
+ *   docker compose run --rm --no-deps \
+ *     -e ORION_REPAIR_CONFIRM=apply-orion-code-normalization \
+ *     repair-codes --actor=<user id> --apply
  *
  * Local:
  *   pnpm --filter @drogueria/web db:normalize:orion -- --actor=<user id>
  *
- * Sin `--apply` no escribe nada: imprime CADA renombre y CADA conflicto, que es
- * lo que hay que leer antes de ejecutar. Los conflictos —dos o más productos
- * peleando el mismo número de Orión— quedan intactos a propósito: decidir cuál
- * sobrevive exige mirar su stock y sus pendientes, y eso lo hace una persona
- * con `db:repair:identidad`.
+ * Sin `--apply` + confirmación exacta no escribe nada: imprime CADA renombre,
+ * CADA conflicto, los códigos que van a revisión manual y los bloqueos del
+ * preflight. Los conflictos —dos o más productos activos con el mismo número—
+ * quedan intactos a propósito: los resuelve `repair-merges`.
  *
- * Código de salida 1 cuando no se aplicó nada, para poder encadenarlo en un
- * runbook.
+ * `--actor` tiene que ser un SUPERADMIN existente, activo y no archivado (se
+ * valida también en dry-run). En el flujo del VPS usá
+ * `scripts/run-orion-identity-repair.sh`, que encadena todo con sus guardas.
+ *
+ * Códigos de salida (los mismos que `merge-orion-conflicts.ts`):
+ *   0  dry-run sin bloqueos, o apply terminado
+ *   1  falla inesperada o corte a mitad de apply
+ *   2  uso inválido o guarda rechazada (actor, confirmación, argumentos)
+ *   3  el preflight encontró bloqueos; apply se negó sin escribir nada
  */
 import { prisma } from "@/lib/db/prisma";
 import {
+  exitCodeForOrionRepairError,
   formatNormalizationReport,
+  normalizationExitCode,
   normalizeOrionCodes,
+  parseOrionRepairCli,
 } from "@/server/services/orion-code-normalization.service";
 
-function readFlag(name: string): string | undefined {
-  const prefix = `--${name}=`;
-  const flag = process.argv.find((arg) => arg.startsWith(prefix));
-  return flag ? flag.slice(prefix.length) : undefined;
-}
-
-async function main(): Promise<boolean> {
-  const actorId = readFlag("actor");
-  if (!actorId) {
-    throw new Error(
-      "Falta --actor=<user id>. Cada renombre queda firmado: sin responsable no se ejecuta.",
-    );
-  }
-
-  const apply = process.argv.includes("--apply");
-  const report = await normalizeOrionCodes({ apply, actorId });
+async function main(): Promise<number> {
+  const options = parseOrionRepairCli(process.argv.slice(2), process.env);
+  const report = await normalizeOrionCodes(options);
   console.log(formatNormalizationReport(report));
-
-  return report.applied;
+  return normalizationExitCode(report);
 }
 
 main()
-  .then(async (applied) => {
+  .then(async (exitCode) => {
     await prisma.$disconnect();
-    process.exit(applied ? 0 : 1);
+    process.exit(exitCode);
   })
   .catch(async (error) => {
     console.error(error instanceof Error ? error.message : error);
@@ -55,5 +53,5 @@ main()
     } catch {
       // El error original ya se imprimió y es el que guía la operación.
     }
-    process.exit(1);
+    process.exit(exitCodeForOrionRepairError(error));
   });

@@ -2,9 +2,11 @@ import { describe, expect, it } from "vitest";
 
 import {
   canonicalOrionCode,
+  findCaseOnlyOrionCollisions,
   isSameOrionIdentity,
   orionCodeVariants,
   orionNumericCore,
+  orionRepairGroupKey,
 } from "./orion-code";
 
 // Los casos salen de producción (31/10/2026): los cuatro formatos que convivían
@@ -79,5 +81,59 @@ describe("orionCodeVariants", () => {
 
   it("fuera de convención solo se busca a sí mismo", () => {
     expect(orionCodeVariants("ABC123")).toEqual(["ABC123"]);
+  });
+});
+
+// Las herramientas de reparación AGRUPAN con una clave más estricta que la de
+// búsqueda: un número escrito distinto es la misma identidad, pero dos códigos
+// fuera de convención que solo difieren en mayúsculas NO se dan por iguales.
+describe("orionRepairGroupKey", () => {
+  it("agrupa por núcleo cuando el código sigue la convención", () => {
+    expect(orionRepairGroupKey("a-31972")).toBe("31972");
+    expect(orionRepairGroupKey(" SKU31972 ")).toBe("31972");
+    expect(orionRepairGroupKey("A31972")).toBe("31972");
+  });
+
+  it("respeta la caja de un código fuera de convención", () => {
+    expect(orionRepairGroupKey("Ori-8842a")).toBe("Ori-8842a");
+    expect(orionRepairGroupKey("ORI-8842A")).toBe("ORI-8842A");
+    expect(orionRepairGroupKey("Ori-8842a")).not.toBe(orionRepairGroupKey("ORI-8842A"));
+  });
+
+  it("solo recorta espacios de un código fuera de convención", () => {
+    expect(orionRepairGroupKey("  ABC123 ")).toBe("ABC123");
+  });
+});
+
+describe("findCaseOnlyOrionCollisions", () => {
+  it("separa para revisión manual los códigos que solo difieren en mayúsculas", () => {
+    const clusters = findCaseOnlyOrionCollisions([
+      { id: "p1", orionCode: "ori-1" },
+      { id: "p2", orionCode: "ORI-1" },
+      { id: "p3", orionCode: "a-20956" },
+      { id: "p4", orionCode: "20956" },
+      { id: "p5", orionCode: "XYZ" },
+    ]);
+
+    expect(clusters).toEqual([
+      {
+        key: "ORI-1",
+        products: [
+          { id: "p1", orionCode: "ori-1" },
+          { id: "p2", orionCode: "ORI-1" },
+        ],
+      },
+    ]);
+  });
+
+  it("no denuncia copias idénticas ni números escritos distinto", () => {
+    expect(
+      findCaseOnlyOrionCollisions([
+        { id: "p1", orionCode: "ABC" },
+        { id: "p2", orionCode: "ABC " },
+        { id: "p3", orionCode: "a-1" },
+        { id: "p4", orionCode: "A1" },
+      ]),
+    ).toEqual([]);
   });
 });
