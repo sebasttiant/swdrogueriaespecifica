@@ -232,7 +232,13 @@ export async function linkOrionCodeAtCapture(
   // `31972` son el mismo Orión. Si `findProductByIdentity` devolviera null ante
   // varias copias y acá no miráramos la lista, el LINK acuñaría una tercera.
   const sharing = await findProductsSharingOrionIdentity(orionCode);
-  const foreign = sharing.find((row) => row.id !== product!.id);
+  // A product that ALREADY holds this Orion identity is identified: the
+  // request is a NOOP for it. Legacy copies of the same number are a job for
+  // the audited repair, not a reason to reject this capture — naming one of
+  // them as holder sent the operator back and forth between the copies.
+  const alreadyHolds =
+    product!.orionCode !== null && isSameOrionIdentity(product!.orionCode, orionCode);
+  const foreign = alreadyHolds ? undefined : sharing.find((row) => row.id !== product!.id);
   if (foreign) {
     return { status: "ORION_CONFLICT", holder: { id: foreign.id, name: foreign.name } };
   }
@@ -294,6 +300,23 @@ export async function linkOrionCodeAtCapture(
     if (!winner) throw error;
     return { status: "ORION_CONFLICT", holder: { id: winner.id, name: winner.name } };
   }
+}
+
+/**
+ * The product that already holds this Orion identity under ANY spelling, or
+ * null when the number is free.
+ *
+ * New codes are always stored canonically, so two new writes collide on the
+ * unique index. Legacy spellings (`31972`, `A-31972`) do not: without this
+ * semantic lookup, a product created with `A31972` would become one more copy
+ * of an existing product. The oldest holder is returned, matching the order of
+ * `findProductsSharingOrionIdentity`.
+ */
+export async function findOrionIdentityHolder(
+  rawOrionCode: string,
+): Promise<Pick<Product, "id" | "name"> | null> {
+  const [holder] = await findProductsSharingOrionIdentity(normalizeOrionCode(rawOrionCode));
+  return holder ? { id: holder.id, name: holder.name } : null;
 }
 
 /**

@@ -37,7 +37,11 @@ import {
   setPendingPurchaseDeposit,
   type SetPendingPurchaseDepositRejection,
 } from "@/server/services/pending.service";
-import { linkOrionCodeAtCapture, linkOrionCode } from "@/server/services/sku-onboarding.service";
+import {
+  findOrionIdentityHolder,
+  linkOrionCodeAtCapture,
+  linkOrionCode,
+} from "@/server/services/sku-onboarding.service";
 import { findProductById } from "@/server/repositories/product.repository";
 import type { PendingForEdit } from "@/server/repositories/pending.repository";
 import { laboratoryCreateCommandKey } from "@/server/domain/laboratory/identity";
@@ -851,6 +855,41 @@ export async function createPendingAction(
         durationMs: elapsed(),
         transaction: "committed",
       });
+    }
+  }
+
+  // A MANUAL product is born with its code. If any product already holds that
+  // Orion number —even under a legacy spelling the unique index cannot see—
+  // creating it would mint one more copy of the same product. Rejected here,
+  // before any write (laboratory included), naming the holder as the way out.
+  if (identity?.kind === "CODE" && capture.manual) {
+    let holder: Awaited<ReturnType<typeof findOrionIdentityHolder>>;
+    try {
+      holder = await findOrionIdentityHolder(identity.orionCode);
+    } catch (error) {
+      logPendingError(correlationId, error);
+      const { errorClass, errorCode } = describeError(error);
+      return failure("No se pudo verificar el código de Orión. Reintentá.", {
+        ...actor,
+        authState: "valid",
+        outcome: "exception",
+        errorClass,
+        errorCode,
+        transaction: "not_started",
+      });
+    }
+    if (holder) {
+      return failure(
+        conflictMessage(holder.name),
+        {
+          ...actor,
+          authState: "valid",
+          outcome: "rejected",
+          errorCode: "ORION_CONFLICT",
+          transaction: "not_started",
+        },
+        { holder: { productId: holder.id, productName: holder.name } },
+      );
     }
   }
 
