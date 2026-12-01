@@ -266,3 +266,162 @@ aparece un problema, **no** restaures: la pérdida de las escrituras posteriores
 sería peor que el defecto. En ese caso, pará, revisá la auditoría — hay un
 asiento por cada efecto, con su estado previo real — y decidí una corrección
 dirigida sobre esas filas.
+
+---
+
+## Reparación masiva de identidad Orión (`repair-codes` → `repair-merges`)
+
+Segunda reparación, distinta de la de SEDATIF de arriba: lleva los códigos de
+Orión a la forma canónica `A` + número y fusiona los productos que comparten el
+mismo número escrito distinto. Medido en producción: 73 grupos en conflicto
+(185 productos) y 204 códigos fuera de forma canónica.
+
+**Primero el VPS de pruebas, con una copia real de producción. Producción
+solo después de una aprobación explícita del resultado en pruebas.**
+
+### Qué hace y qué no
+
+- `repair-codes` renombra un producto cuando nadie más reclama su número. No
+  fusiona nada.
+- `repair-merges` fusiona productos activos con el mismo número: elige
+  sobreviviente, libera los códigos de los perdedores, canoniza el
+  sobreviviente, reasigna pendientes y faltantes abiertos y desactiva (no borra)
+  los perdedores. Corre **siempre después** de `repair-codes`.
+- Un grupo con stock en **más de una copia** queda `bloqueado`: se informa y se
+  salta. **Nunca se mueve inventario.** Consolidarlo es una decisión humana.
+- Los códigos fuera de convención que solo difieren en mayúsculas
+  (`Ori-8842a` / `ORI-8842A`) van a **revisión manual**: ninguna herramienta
+  los agrupa, renombra ni fusiona.
+- `repair-claims` **no** forma parte de este flujo. No lo ejecutes.
+
+### Guardas (en las dos herramientas y en el wrapper)
+
+| Guarda | Qué exige |
+| --- | --- |
+| Responsable | `--actor` = SUPERADMIN existente, activo y no archivado. Se valida **también en dry-run**. |
+| Preflight | Antes de la primera escritura se predicen los choques con el índice único de `orionCode`, incluido el código canónico que ya ocupa un producto **inactivo**. Con un solo bloqueo, apply se niega **entero**, sin escribir. |
+| Confirmación | `--apply` solo no alcanza. Dentro del contenedor: `ORION_REPAIR_CONFIRM=apply-orion-code-normalization` (codes) o `apply-orion-conflict-merge` (merges). El wrapper los pasa con `docker compose run -e`, por invocación; nunca se guardan en el archivo de entorno ni en `docker-compose.yml`. |
+| Flujo | El wrapper exige `CONFIRM_ORION_IDENTITY_REPAIR=apply-orion-identity-repair` para `--apply`. |
+| Producción | Un host de producción exige además `ORION_REPAIR_PRODUCTION_APPROVED=approved-after-test-vps-validation`, incluso para el dry-run, porque detener web ya es una ventana de mantenimiento. |
+
+Códigos de salida de `repair-codes` y `repair-merges`:
+
+| Código | Significado |
+| --- | --- |
+| 0 | dry-run sin bloqueos, o apply terminado |
+| 1 | falla inesperada, o corte a mitad de apply |
+| 2 | uso inválido o guarda rechazada (actor, confirmación, argumentos) |
+| 3 | el preflight encontró bloqueos: el dry-run los lista y apply se niega sin escribir |
+
+`scripts/run-orion-identity-repair.sh` usa los mismos códigos. Cualquier
+precondición del entorno que falle (host, commit, backup, postcheck) sale con 1.
+
+### O1 — VPS de pruebas (`vpsovhcloudsoprotelco`)
+
+1. **Deploy del commit a validar** en pruebas, con
+   `DEPLOY_TARGET=vpsovhcloudsoprotelco EXPECTED_SHA=<sha> ./deploy.sh`. El deploy
+   construye `repair-codes` y `repair-merges`.
+2. **Backup de producción con checksum**, y restauración en pruebas, como en
+   los pasos 2 y 3 de arriba: `backup-data.sh` en producción, `sha256sum` desde
+   el directorio del backup, copia de los dos archivos y
+   `bash scripts/restore-data.sh <archivo.tar.gz>` en pruebas. Ese mismo
+   `.tar.gz` (con su `.sha256` al lado) es el `BACKUP_FILE` del wrapper y el
+   punto de rollback.
+3. **Elegir el responsable** contra la copia restaurada:
+
+   ```sql
+   SELECT id, email FROM users
+    WHERE role = 'SUPERADMIN' AND active AND "archivedAt" IS NULL;
+   ```
+
+4. **Dry-run completo** (por defecto; no escribe):
+
+   ```bash
+   cd /opt/docker/swdrogueriaespecifica
+   DEPLOY_TARGET=vpsovhcloudsoprotelco \
+   EXPECTED_SHA=$(git rev-parse HEAD) \
+   BACKUP_FILE=<ruta>/drogueria-data-backup-<fecha>.tar.gz \
+     ./scripts/run-orion-identity-repair.sh <superadmin id> \
+     | tee /var/tmp/orion-dry-run.txt
+   ```
+
+   El wrapper verifica el host, el commit y el árbol limpio, y comprueba el
+   `.sha256`. Después construye las imágenes, detiene web, toma la foto de
+   conteos y stock y corre `repair-codes` y luego `repair-merges` en dry-run.
+   Con la foto sin cambios, reinicia web.
+
+   Leé `/var/tmp/orion-dry-run.txt` completo. Se guarda fuera del repositorio
+   para que la guarda del árbol limpio no bloquee la siguiente corrida. Revisá
+   renombres, merges, `bloqueados` con su motivo, `revisión manual`, `bloqueos
+   de preflight` y la línea `totales:`.
+
+   - **Salida 3**: hay bloqueos de preflight. **No apliques.** Cada línea dice
+     qué producto necesita qué código y quién lo ocupa (por ejemplo, un
+     producto inactivo). Decidilo a mano, por ejemplo con `db:repair:identidad`,
+     y repetí el dry-run hasta que salga 0.
+   - **Salida 0**: el plan es aplicable. Los `bloqueados` por stock y la
+     `revisión manual` son esperables; quedan intactos.
+
+   Con `| tee`, el código de salida que muestra el shell es el de `tee`:
+   usá `echo "${PIPESTATUS[0]}"` justo después para ver el del wrapper.
+
+5. **Apply en pruebas**:
+
+   ```bash
+   DEPLOY_TARGET=vpsovhcloudsoprotelco \
+   EXPECTED_SHA=$(git rev-parse HEAD) \
+   BACKUP_FILE=<ruta>/drogueria-data-backup-<fecha>.tar.gz \
+   CONFIRM_ORION_IDENTITY_REPAIR=apply-orion-identity-repair \
+     ./scripts/run-orion-identity-repair.sh <superadmin id> --apply \
+     | tee /var/tmp/orion-apply.txt
+   ```
+
+   Repite los dos dry-runs. Después aplica `repair-codes` y **luego**
+   `repair-merges`, y corre los postchecks: total de productos, stock legado
+   (`product_batches`), stock canónico (`lots`), pendientes y faltantes
+   **idénticos** a la foto previa. Con todo verde, reinicia web e imprime el
+   comando exacto de rollback.
+
+   Si algo falla **después de empezar a escribir**, web queda **detenida** a
+   propósito y el script imprime:
+
+   ```bash
+   cd /opt/docker/swdrogueriaespecifica && bash scripts/restore-data.sh '<BACKUP_FILE>'
+   ```
+
+   Ese comando reemplaza la base **entera** por el backup. En pruebas es el
+   camino normal para repetir el ensayo.
+
+6. **Validar en pruebas**:
+   - Repetir el dry-run del paso 4 debe dar `renombres (0)`, y en `merges` solo
+     lo que haya quedado intencionalmente fuera.
+   - Para dos grupos fusionados: el sobreviviente tiene `A<número>`, conserva
+     su stock y recibió los pendientes y faltantes abiertos. Los perdedores
+     siguen existiendo con `active = false` y `orionCode = NULL`.
+   - Un grupo `bloqueado` por stock conserva sus copias y su stock **intactos**.
+   - Hay un asiento de auditoría por efecto, firmado por el `--actor`.
+   - En la aplicación: capturar un pendiente con un número que estaba
+     duplicado no vuelve a dar `ORION_CONFLICT`.
+
+   Si algo de esta lista falla, se restaura el backup y **no** se va a
+   producción.
+
+### O2 — Producción (`vpsovhcloudilasesorias`), solo con aprobación explícita
+
+Solo con O1 completo y aprobado explícitamente. Vale la regla de la sección
+**La ventana de mantenimiento abarca TODO el paso 8** de arriba: el único
+rollback restaura la base completa, así que la ventana de toda la base abre
+**antes** del backup y cierra recién con la validación en verde.
+
+1. Abrir la ventana. Nadie escribe.
+2. Backup fresco con la ventana abierta, más su `.sha256` verificado.
+3. Dry-run con el wrapper, declarando `DEPLOY_TARGET=vpsovhcloudilasesorias` y
+   `ORION_REPAIR_PRODUCTION_APPROVED=approved-after-test-vps-validation`.
+   Compararlo con `orion-dry-run.txt` de pruebas. Si aparece un bloqueo nuevo,
+   o una diferencia que no se explique por la operación posterior al backup,
+   cerrá sin aplicar.
+4. Apply con el mismo comando que en O1.5, más
+   `ORION_REPAIR_PRODUCTION_APPROVED=approved-after-test-vps-validation`.
+5. Validaciones de O1.6 contra producción. Cerrar la ventana solo en verde.
+   Cerrada la ventana, **no** se restaura: cualquier corrección se hace
+   dirigida, leyendo la auditoría.
