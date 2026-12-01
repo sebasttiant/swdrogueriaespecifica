@@ -50,6 +50,11 @@ DB_SERVICE="${DB_SERVICE:-postgres}"
 MIGRATE_SERVICE="${MIGRATE_SERVICE:-migrate}"
 SEED_SERVICE="${SEED_SERVICE:-seed}"
 REPAIR_SERVICE="${REPAIR_SERVICE:-repair}"
+# Reparación de identidad Orión (scripts/run-orion-identity-repair.sh). Se
+# construyen en cada deploy para que la ventana de mantenimiento use la imagen
+# del commit desplegado y no una vieja que siga con las guardas anteriores.
+REPAIR_CODES_SERVICE="${REPAIR_CODES_SERVICE:-repair-codes}"
+REPAIR_MERGES_SERVICE="${REPAIR_MERGES_SERVICE:-repair-merges}"
 HEALTH_TIMEOUT="${HEALTH_TIMEOUT:-180}"   # segundos a esperar a que `web` quede healthy
 
 # --------------------------------------------------------------------------
@@ -212,7 +217,9 @@ docker compose build \
   "$WEB_SERVICE" \
   "$MIGRATE_SERVICE" \
   "$SEED_SERVICE" \
-  "$REPAIR_SERVICE"
+  "$REPAIR_SERVICE" \
+  "$REPAIR_CODES_SERVICE" \
+  "$REPAIR_MERGES_SERVICE"
 
 echo "==> Starting database..."
 docker compose up -d "$DB_SERVICE"
