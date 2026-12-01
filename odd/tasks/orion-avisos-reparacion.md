@@ -8,12 +8,14 @@ Forecast: five reviewable work units, above 400 authored changed lines. Delivery
 3. S3 — “Código + prueba en VPS de pruebas”
 4. S4 — “PR con CI y merge (recomendado)”
 5. S5 — “pero que solucione trodo ya que sabes la falla qu7e no reviente haz todo el flujo correcto ci/cd”
+6. S6 — “OK pero l ovital no dañes nada de el tema  solucionemos de raiz esas fallas y probasmos en e lvps de pruebas”
 
 ## Tasks
 - [x] T1 — S1, S5 — Prevent new Orion identity conflicts during pending capture; add behavior-first regression coverage. Route: delegated writer (parallel independent unit). Commit: `7d65908b`.
 - [x] T2 — S2, S5 — Generate and expose reliable availability/warehouse notices for the creator and supervisors; preserve existing authorization boundaries. Route: delegated writer (parallel independent unit). Commits: `a60b2023`, `adde80fb`.
-- [ ] T3 — S1, S3, S5 — Harden the audited catalog repair workflow, prechecks, dry-run/apply guards, and rollback documentation for a real database copy. Route: delegated writer after T1 seam because it shares Orion identity invariants. Blocked: writer quota unavailable; no repair-tool edits were made.
-- [ ] T4 — S3, S4, S5 — Add CI/CD verification and a bounded test-VPS validation procedure without applying changes to production. Route: inline after implementation seams. Commit: pending.
+- [x] T3 — S1, S3, S5, S6 — Harden the audited catalog repair workflow, prechecks, dry-run/apply guards, and rollback documentation for a real database copy. Route: delegated writer. Commits: `4892e486` (PR #353 merged), `790ed3e0` + main-merge `82693871` (PR #354; CI pending).
+- [ ] T6 — S2, S5, S6 — Close every remaining availability-notice gap at the root: stock reclaim on pending edit, ownerless pendings, and invoice-without-stock reconciliation. Route: delegated writer, appended to PR #351 branch. Verification: 3,263 unit tests, typecheck and lint pass; PostgreSQL gate running. Commit: pending.
+- [ ] T4 — S3, S4, S5 — Add CI/CD verification and a bounded test-VPS validation procedure without applying changes to production. Route: inline after implementation seams. PRs #353 and #354 opened; test-VPS execution pending.
 - [ ] T5 — S1-S5 — Run full verification, independent high-risk verification, native assessment/review when due, create/approve the issue, open the PR, observe CI, and merge only after checks pass. Route: parent. Commit: pending.
 
 ## Log
@@ -30,3 +32,5 @@ L4 — “haz el merger main yo pruebo con la bd de el app real en el vps de pru
 L5 — “pero que solucione trodo ya que sabes la falla qu7e no reviente haz todo el flujo correcto ci/cd”
 L6 — Approved issues: #348 (Orion identity conflicts) and #349 (reliable arrival notices). User selected `feature-branch-chain` for delivery.
 L7 — Verification: 3,237 unit tests, typecheck and focused lint passed; isolated PostgreSQL notice integration passed 16/16. Native assessment was unavailable because the package-local binary is missing. Both independent verifier attempts were unavailable due quota and were not retried.
+L8 — PR #350 merged as `e70f3518`; PR #352 merged as `ab10c22b`; PR #353 merged as `4892e486` after two complete green CI runs (the second after strict-main update). Repair delivery PR #354 (guarded VPS flow/runbook) is retargeted to `main` and its CI is running.
+L9 — T6 closes silent availability transitions from pending edit/reclaim, ownerless creation, and invoice-without-stock reconciliation using the existing transactional outbox and transition key. Full unit result: 3,263 tests passed; isolated PostgreSQL verification is running.

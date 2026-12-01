@@ -10,6 +10,8 @@ import {
 } from "@/server/services/arrival-notice.service";
 import {
   AGGREGATE_TYPE_PENDING,
+  enqueuePendingArrivalNotification,
+  enqueuePendingAvailabilityNotification,
   NOTIFICATION_EVENT,
 } from "@/server/services/notification-outbox.service";
 
@@ -94,7 +96,7 @@ async function notify(pendingId: string, recipientId: string, eventType: string)
 }
 
 async function pending(opts: {
-  ownerId: string;
+  ownerId: string | null;
   availability: Availability;
   status?: "PENDIENTE" | "PARCIAL" | "ENTREGADO" | "CANCELADO";
   events?: string[];
@@ -116,6 +118,7 @@ async function pending(opts: {
   });
   pendings.push(row.id);
   for (const eventType of opts.events ?? []) {
+    if (!opts.ownerId) throw new Error("an ownerless pending is notified through the outbox service");
     await notify(row.id, opts.ownerId, eventType);
   }
   return row.id;
@@ -171,6 +174,82 @@ describe("arrival notices · audience", () => {
 
     expect(seen.ids).toEqual([]);
     expect(seen.count).toBe(0);
+  });
+});
+
+// --------------------------------------------------------------------------
+// A pending without a creator. It used to get NO event, so supervision never
+// saw it. The real outbox service now addresses it to every active supervisor;
+// creator-scoped audiences have no creator to match and see nothing.
+// --------------------------------------------------------------------------
+describe("arrival notices · ownerless pending", () => {
+  it("an ownerless available pending reaches supervision, not operators or the warehouse", async () => {
+    const id = await pending({ ownerId: null, availability: "DISPONIBLE_COMPLETO" });
+    await enqueuePendingAvailabilityNotification({ pendingId: id, availabilityStatus: "DISPONIBLE_COMPLETO" });
+
+    const supervision = await visibleTo(users.supervisor, "SUPERVISOR");
+    expect(supervision.ids).toContain(id);
+    expect(supervision.list.find((notice) => notice.pendingId === id)).toMatchObject({
+      ownerId: null,
+      availabilityStatus: "DISPONIBLE_COMPLETO",
+    });
+    expect(supervision.count).toBe(supervision.list.length);
+
+    for (const [viewer, role] of [
+      [users.seller, "OPERADOR"],
+      [users.otherSeller, "OPERADOR"],
+      [users.warehouse, "BODEGA"],
+    ] as const) {
+      const seen = await visibleTo(viewer, role);
+      expect(seen.ids).not.toContain(id);
+      expect(seen.count).toBe(0);
+    }
+  });
+
+  it("the supervisor is a recipient of the ownerless event; operators are not", async () => {
+    const id = await pending({ ownerId: null, availability: "DISPONIBLE_PARCIAL" });
+    await enqueuePendingAvailabilityNotification({ pendingId: id, availabilityStatus: "DISPONIBLE_PARCIAL" });
+
+    const recipients = (
+      await prisma.notificationOutbox.findMany({ where: { aggregateId: id }, select: { recipientId: true } })
+    ).map((row) => row.recipientId);
+
+    expect(recipients).toContain(users.supervisor);
+    expect(recipients).not.toContain(users.seller);
+    expect(recipients).not.toContain(users.otherSeller);
+    expect(recipients).not.toContain(users.warehouse);
+  });
+
+  it("repeating the ownerless transition never duplicates the supervisor's event", async () => {
+    const id = await pending({ ownerId: null, availability: "DISPONIBLE_COMPLETO" });
+    const input = { pendingId: id, availabilityStatus: "DISPONIBLE_COMPLETO" as const };
+    await enqueuePendingAvailabilityNotification(input);
+    const first = await prisma.notificationOutbox.count({ where: { aggregateId: id } });
+    await enqueuePendingAvailabilityNotification(input);
+
+    expect(await prisma.notificationOutbox.count({ where: { aggregateId: id } })).toBe(first);
+    expect(
+      await prisma.notificationOutbox.count({ where: { aggregateId: id, recipientId: users.supervisor } }),
+    ).toBe(1);
+  });
+
+  it("an ownerless warehouse arrival reaches supervision only", async () => {
+    const id = await pending({ ownerId: null, availability: "LLEGO_BODEGA" });
+    await enqueuePendingArrivalNotification(id);
+
+    expect((await visibleTo(users.supervisor, "SUPERVISOR")).ids).toContain(id);
+    expect((await visibleTo(users.seller, "OPERADOR")).ids).not.toContain(id);
+    expect((await visibleTo(users.warehouse, "BODEGA")).ids).not.toContain(id);
+  });
+
+  it("an owned pending still notifies only its creator", async () => {
+    const id = await pending({ ownerId: users.seller, availability: "DISPONIBLE_COMPLETO" });
+    await enqueuePendingAvailabilityNotification({ pendingId: id, availabilityStatus: "DISPONIBLE_COMPLETO" });
+
+    const recipients = (
+      await prisma.notificationOutbox.findMany({ where: { aggregateId: id }, select: { recipientId: true } })
+    ).map((row) => row.recipientId);
+    expect(recipients).toEqual([users.seller]);
   });
 });
 

@@ -17,6 +17,8 @@ const { prismaMock, tx } = vi.hoisted(() => {
     // Real `enqueuePendingAvailabilityNotification` runs against this tx: the
     // notice must be written in the SAME transaction that made the pending ready.
     notificationOutbox: { findUnique: vi.fn(), create: vi.fn() },
+    // Supervision recipients of an ownerless pending's notice.
+    user: { findMany: vi.fn() },
     missingItem: { create: vi.fn(), updateMany: vi.fn(), findFirst: vi.fn(), update: vi.fn() },
     pendingInventoryReservation: { findMany: vi.fn(), upsert: vi.fn(), deleteMany: vi.fn(), delete: vi.fn(), update: vi.fn(), groupBy: vi.fn() },
     productBatch: { aggregate: vi.fn(), update: vi.fn(), updateMany: vi.fn() },
@@ -173,6 +175,9 @@ beforeEach(() => {
   // mock obligaba al código de producción a defenderse de un caso que la base
   // no produce.
   tx.pendingInventoryReservation.findMany.mockResolvedValue([]);
+  // Same reason: an ownerless pending's notice looks up supervision, and
+  // `findMany` answers an array even when nobody matches.
+  tx.user.findMany.mockResolvedValue([]);
   // Sin clave de idempotencia (la mayoría de los tests) este mock ni se
   // consulta; con clave, "ninguna entrega la usó todavía" es el default sano.
   tx.pendingDelivery.findUnique.mockResolvedValue(null);
@@ -551,14 +556,34 @@ describe("registerPending · availability notice at creation", () => {
     });
   });
 
-  it("a ready pending without a creator registers fine and enqueues nothing", async () => {
+  it("a ready pending without a creator registers fine and its notice reaches supervision", async () => {
+    // S2: "creator and supervisors". There is no creator to notify, but
+    // supervision must still learn the order can be invoiced.
     pendingCreatedBy("pend_orphan", null);
+    tx.user.findMany.mockResolvedValueOnce([{ id: "sup-1" }]);
     mockStock(10);
 
     const result = await registerPending({ ...baseInput, createdById: undefined });
 
     expect(result.pending.id).toBe("pend_orphan");
-    expect(tx.notificationOutbox.create).not.toHaveBeenCalled();
+    expect(tx.notificationOutbox.create).toHaveBeenCalledTimes(1);
+    expect(tx.notificationOutbox.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        recipientId: "sup-1",
+        eventType: "pending.availability.full",
+        aggregateId: "pend_orphan",
+        transitionKey: "DISPONIBLE_COMPLETO",
+      }),
+    });
+  });
+
+  it("a ready pending with a creator never fans out to supervision", async () => {
+    pendingCreatedBy("pend_ready", "user_1");
+    mockStock(10);
+
+    await registerPending(baseInput);
+
+    expect(tx.user.findMany).not.toHaveBeenCalled();
   });
 
   it("no stock at creation means no availability notice", async () => {
@@ -2687,6 +2712,163 @@ describe("updatePending", () => {
       const result = await updatePending({ ...correction, ...OWNER }, now);
 
       expect(result.outcome).toBe("UPDATED");
+    });
+  });
+
+  // ------------------------------------------------------------------------
+  // A product or quantity correction rebuilds the claim against the shelf
+  // (`reclaimPendingStock`). When that rebuild leaves the pending AVAILABLE it
+  // is the same availability transition an inventory entry or a ready-at-
+  // capture registration produces, so it must enqueue the same canonical
+  // notice, in the same transaction, deduplicated by the transition key.
+  // ------------------------------------------------------------------------
+  describe("availability notice when the claim is rebuilt", () => {
+    // The outbox as the unique index sees it: one row per recipient,
+    // aggregate and transition key. A repeated transition finds its row.
+    let outbox: Map<string, Record<string, unknown>>;
+
+    function outboxKey(identity: Record<string, unknown>): string {
+      return [
+        identity.recipientId,
+        identity.aggregateType,
+        identity.aggregateId,
+        identity.transitionKey,
+      ].join("|");
+    }
+
+    beforeEach(() => {
+      outbox = new Map();
+      tx.notificationOutbox.findUnique.mockImplementation(({ where }) =>
+        Promise.resolve(
+          outbox.get(outboxKey(where.recipientId_aggregateType_aggregateId_transitionKey)) ?? null,
+        ),
+      );
+      tx.notificationOutbox.create.mockImplementation(({ data }) => {
+        const row = { id: `outbox-${outbox.size + 1}`, ...data };
+        outbox.set(outboxKey(data), row);
+        return Promise.resolve(row);
+      });
+      tx.pendingInventoryReservation.groupBy.mockResolvedValue([]);
+      tx.missingItem.findFirst.mockResolvedValue(null);
+      tx.missingItem.create.mockImplementation(({ data }) =>
+        Promise.resolve({ id: "miss-1", ...data }),
+      );
+      tx.user.findMany.mockResolvedValue([]);
+    });
+
+    afterEach(() => {
+      tx.pending.findUnique.mockReset();
+      tx.notificationOutbox.findUnique.mockReset();
+      tx.notificationOutbox.create.mockReset();
+      tx.missingItem.findFirst.mockReset();
+      tx.missingItem.create.mockReset();
+      tx.user.findMany.mockReset();
+    });
+
+    /**
+     * The locked pending, plus `units` free on one batch of its product. The
+     * claimable-batch lock is the only `FOR UPDATE OF pb` that filters by
+     * batch status; the rest of the SQL keeps answering as `lockedForEdit`.
+     */
+    function lockedWithShelf(units: number, overrides: Record<string, unknown> = {}) {
+      lockedForEdit(overrides);
+      const base = tx.$queryRaw.getMockImplementation()!;
+      tx.$queryRaw.mockImplementation((...args: unknown[]) => {
+        const sql = lockSqlFrom(args);
+        if (sql.includes("FOR UPDATE OF pb") && sql.includes("pb.status")) {
+          return Promise.resolve(units > 0 ? [{ id: "batch-1", quantity: units }] : []);
+        }
+        return base(...args);
+      });
+      // The outbox reads the recipient from the aggregate, never from the caller.
+      const createdById = "createdById" in overrides ? overrides.createdById : "op-1";
+      tx.pending.findUnique.mockResolvedValue({ id: "pend-1", createdById });
+    }
+
+    function enqueued(): Array<Record<string, unknown>> {
+      return tx.notificationOutbox.create.mock.calls.map(
+        ([args]) => (args as { data: Record<string, unknown> }).data,
+      );
+    }
+
+    it("a quantity correction that the shelf covers enqueues the full notice for the creator", async () => {
+      lockedWithShelf(20);
+
+      await updatePending({ ...correction, ...OWNER }, now);
+
+      expect(enqueued()).toEqual([
+        expect.objectContaining({
+          recipientId: "op-1",
+          eventType: "pending.availability.full",
+          aggregateType: "Pending",
+          aggregateId: "pend-1",
+          transitionKey: "DISPONIBLE_COMPLETO",
+        }),
+      ]);
+      // Inside the correction's transaction, never through the global client.
+      expect(prismaMock.$transaction).toHaveBeenCalledTimes(1);
+    });
+
+    it("a product change that lands on stock enqueues the notice", async () => {
+      lockedWithShelf(20);
+
+      await updatePending({ ...correction, productId: "prod-2", ...MANAGER }, now);
+
+      expect(enqueued()).toEqual([
+        expect.objectContaining({ recipientId: "op-1", transitionKey: "DISPONIBLE_COMPLETO" }),
+      ]);
+    });
+
+    it("a correction the shelf covers only in part enqueues the partial notice", async () => {
+      lockedWithShelf(5);
+
+      await updatePending({ ...correction, ...OWNER }, now);
+
+      expect(enqueued()).toEqual([
+        expect.objectContaining({
+          eventType: "pending.availability.partial",
+          transitionKey: "DISPONIBLE_PARCIAL",
+        }),
+      ]);
+    });
+
+    it("repeating the same transition never creates a second notice", async () => {
+      lockedWithShelf(20);
+      await updatePending({ ...correction, ...OWNER }, now);
+
+      // A second correction of the same pending that also ends complete.
+      lockedWithShelf(20, { quantity: 12 });
+      await updatePending({ ...correction, quantity: 11, ...OWNER }, now);
+
+      expect(tx.notificationOutbox.create).toHaveBeenCalledTimes(1);
+      expect(outbox.size).toBe(1);
+    });
+
+    it("a rebuild that leaves the pending without stock enqueues nothing", async () => {
+      lockedWithShelf(0);
+
+      await updatePending({ ...correction, ...OWNER }, now);
+
+      expect(tx.notificationOutbox.findUnique).not.toHaveBeenCalled();
+      expect(tx.notificationOutbox.create).not.toHaveBeenCalled();
+    });
+
+    it("a correction that does not touch the claim enqueues nothing", async () => {
+      lockedWithShelf(20, { quantity: 12 });
+
+      await updatePending({ ...correction, quantity: 12, ...OWNER }, now);
+
+      expect(tx.notificationOutbox.create).not.toHaveBeenCalled();
+    });
+
+    it("an ownerless pending made available by the rebuild reaches supervision", async () => {
+      lockedWithShelf(20, { createdById: null });
+      tx.user.findMany.mockResolvedValue([{ id: "adm-1" }, { id: "sup-1" }]);
+
+      await updatePending({ ...correction, ...MANAGER }, now);
+
+      expect(enqueued().map((data) => data.recipientId)).toEqual(["adm-1", "sup-1"]);
+      expect(enqueued().every((data) => data.transitionKey === "DISPONIBLE_COMPLETO")).toBe(true);
     });
   });
 });

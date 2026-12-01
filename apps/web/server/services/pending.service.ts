@@ -1730,15 +1730,27 @@ async function reclaimPendingStock(
     now: input.now,
   });
   const ready = input.deliveredQuantity + reserved;
+  const availabilityStatus =
+    ready === 0 ? "ESPERANDO" : ready >= input.quantity ? "DISPONIBLE_COMPLETO" : "DISPONIBLE_PARCIAL";
   await tx.pending.update({
     where: { id: input.pendingId },
     data: {
       inventoryReadyQuantity: ready,
       reservedInventoryQuantity: reserved,
-      availabilityStatus:
-        ready === 0 ? "ESPERANDO" : ready >= input.quantity ? "DISPONIBLE_COMPLETO" : "DISPONIBLE_PARCIAL",
+      availabilityStatus,
     },
   });
+  // A rebuilt claim that leaves the pending available IS an availability
+  // transition, exactly like registration and inventory entry: same canonical
+  // notice, same transaction. The transition key is the state reached, so a
+  // repeated correction that lands on the same state reuses the stored event
+  // instead of creating a second one.
+  if (availabilityStatus !== "ESPERANDO") {
+    await enqueuePendingAvailabilityNotification(
+      { pendingId: input.pendingId, availabilityStatus },
+      tx,
+    );
+  }
 
   const deficit = computeMissingQuantity(input.quantity, ready);
   const open = await tx.missingItem.findFirst({
