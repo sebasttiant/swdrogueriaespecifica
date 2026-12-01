@@ -172,10 +172,15 @@ describe("markMissingItemArrived · lo que NO hace", () => {
 
   it("NO encola aviso de llegada al vendedor", async () => {
     const id = await nuevoFaltante("PEDIDO", { conPendiente: true });
+    const { originId } = await prisma.missingItem.findUniqueOrThrow({ where: { id } });
 
     await marcar(id);
 
-    expect(await prisma.notificationOutbox.count()).toBe(0);
+    expect(
+      await prisma.notificationOutbox.count({
+        where: { aggregateType: "Pending", aggregateId: originId! },
+      }),
+    ).toBe(0);
   });
 });
 

@@ -223,7 +223,11 @@ describe("lectura y estados", () => {
     // aviso sale dos veces por el transporte externo.
     const payload = { pendingId: "pending-uno", availabilityStatus: "DISPONIBLE_PARCIAL" };
     const fingerprint = fingerprintOf(EVENT_TYPE, payload);
-    await enqueueOutboxEvent({ ...identity(TRANSITION_KEY()), fingerprint, payload });
+    const event = await enqueueOutboxEvent({
+      ...identity(TRANSITION_KEY()),
+      fingerprint,
+      payload,
+    });
 
     let secondBatch: string[] = [];
     const firstBatch = await prisma.$transaction(async (tx) => {
@@ -235,8 +239,12 @@ describe("lectura y estados", () => {
       return mine.map((e) => e.id);
     });
 
-    expect(firstBatch).toHaveLength(1);
-    expect(secondBatch).toHaveLength(0);
+    // Otros archivos pueden crear eventos en la misma base en paralelo. El
+    // contrato es que ESTE evento no aparezca en ambos lotes, no que la cola
+    // global contenga exactamente una fila.
+    expect(firstBatch).toContain(event.id);
+    expect(secondBatch).not.toContain(event.id);
+    expect(firstBatch.filter((id) => secondBatch.includes(id))).toEqual([]);
   });
 
   it("markOutboxEventSent marca SENT con sentAt y lo saca de la cola", async () => {

@@ -114,12 +114,16 @@ describe("las alertas siguen al CREADOR, no al rol", () => {
     "un pendiente creado por %s recibe su alerta de llegada",
     async (rol) => {
       const creadorId = actores[rol]!;
-      const { missingItem } = await nuevoPendiente(6, creadorId);
+      const { pending, missingItem } = await nuevoPendiente(6, creadorId);
 
       await marcarLlegada(missingItem!.id, actores.SUPERADMIN!);
 
       const evento = await prisma.notificationOutbox.findFirstOrThrow({
-        where: { eventType: "pending.arrival.warehouse" },
+        where: {
+          aggregateId: pending.id,
+          eventType: "pending.arrival.warehouse",
+          recipientId: creadorId,
+        },
       });
       expect(evento.recipientId).toBe(creadorId);
     },
@@ -129,7 +133,7 @@ describe("las alertas siguen al CREADOR, no al rol", () => {
     "un pendiente creado por %s recibe su alerta de disponibilidad",
     async (rol) => {
       const creadorId = actores[rol]!;
-      await nuevoPendiente(6, creadorId);
+      const { pending } = await nuevoPendiente(6, creadorId);
 
       await registerInventoryEntry({
         productId,
@@ -141,7 +145,11 @@ describe("las alertas siguen al CREADOR, no al rol", () => {
       });
 
       const evento = await prisma.notificationOutbox.findFirstOrThrow({
-        where: { eventType: "pending.availability.full" },
+        where: {
+          aggregateId: pending.id,
+          eventType: "pending.availability.full",
+          recipientId: creadorId,
+        },
       });
       expect(evento.recipientId).toBe(creadorId);
     },
@@ -150,12 +158,16 @@ describe("las alertas siguen al CREADOR, no al rol", () => {
   // Quien RECIBE la mercadería no es el destinatario del aviso. El aviso es
   // para quien tiene al cliente esperando; bodega ya sabe que la descargó.
   it("el aviso NO va a quien marcó la llegada", async () => {
-    const { missingItem } = await nuevoPendiente(6, actores.VENDEDOR!);
+    const { pending, missingItem } = await nuevoPendiente(6, actores.VENDEDOR!);
 
     await marcarLlegada(missingItem!.id, actores.ADMIN!);
 
     const evento = await prisma.notificationOutbox.findFirstOrThrow({
-      where: { eventType: "pending.arrival.warehouse" },
+      where: {
+        aggregateId: pending.id,
+        eventType: "pending.arrival.warehouse",
+        recipientId: actores.VENDEDOR!,
+      },
     });
     expect(evento.recipientId).toBe(actores.VENDEDOR);
     expect(evento.recipientId).not.toBe(actores.ADMIN);

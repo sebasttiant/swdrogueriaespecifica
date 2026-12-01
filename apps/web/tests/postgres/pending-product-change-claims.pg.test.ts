@@ -33,6 +33,15 @@ beforeAll(async () => {
 
 afterEach(async () => {
   const products = [productA, productB];
+  const pendingIds = (
+    await prisma.pending.findMany({
+      where: { productId: { in: products } },
+      select: { id: true },
+    })
+  ).map(({ id }) => id);
+  await prisma.notificationOutbox.deleteMany({
+    where: { aggregateType: "Pending", aggregateId: { in: pendingIds } },
+  });
   await prisma.pendingInventoryReservation.deleteMany({ where: { batch: { productId: { in: products } } } });
   await prisma.missingItem.deleteMany({ where: { productId: { in: products } } });
   await prisma.productBatch.deleteMany({ where: { productId: { in: products } } });
