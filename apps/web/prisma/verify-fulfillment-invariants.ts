@@ -105,16 +105,16 @@ async function main() {
   const pendingA = await prisma.pending.findUniqueOrThrow({ where: { id: a.pending.id } });
   const pendingB = await prisma.pending.findUniqueOrThrow({ where: { id: b.pending.id } });
 
-  assert(pendingA.inventoryReadyQuantity === 4, "A toma 4 de las 5 unidades");
-  assert(pendingB.inventoryReadyQuantity === 1, "B toma solo la unidad que quedaba, no las 5 otra vez");
+  assert(pendingA.inventoryReadyQuantity === 0, "A espera confirmación explícita de bodega");
+  assert(pendingB.inventoryReadyQuantity === 0, "B tampoco reclama stock histórico al registrarse");
 
   const totalMissing = await prisma.missingItem.aggregate({
     where: { productId: product.id, status: { in: ["FALTANTE", "PEDIDO", "EN_BODEGA"] } },
     _sum: { quantity: true },
   });
   assert(
-    (totalMissing._sum.quantity ?? 0) === 3,
-    `el faltante a comprar es 3 (obtenido: ${totalMissing._sum.quantity ?? 0})`,
+    (totalMissing._sum.quantity ?? 0) === 8,
+    `el faltante conserva las 8 unidades hasta una entrada explícita (obtenido: ${totalMissing._sum.quantity ?? 0})`,
   );
 
   const remaining = await prisma.productBatch.aggregate({
@@ -123,18 +123,16 @@ async function main() {
   });
   assert(
     (remaining._sum.quantity ?? 0) === 5,
-    `el lote físico NO se toca al registrar pedidos (obtenido: ${remaining._sum.quantity ?? 0})`,
+    `el lote histórico no se toca ni autoriza disponibilidad al registrar pedidos (obtenido: ${remaining._sum.quantity ?? 0})`,
   );
 
-  // El compromiso vive en el pendiente, no en el lote: es lo que permite saber
-  // cuánto del stock ya tiene dueño sin alterar el conteo de la estantería.
   const committed = await prisma.pending.aggregate({
     where: { productId: product.id, status: { notIn: ["ENTREGADO", "CANCELADO", "CLOSED_PARTIAL"] } },
     _sum: { inventoryReadyQuantity: true },
   });
   assert(
-    (committed._sum.inventoryReadyQuantity ?? 0) === 5,
-    `las 5 unidades quedan comprometidas y trazadas (obtenido: ${committed._sum.inventoryReadyQuantity ?? 0})`,
+    (committed._sum.inventoryReadyQuantity ?? 0) === 0,
+    `ninguna unidad queda comprometida sin confirmación de bodega (obtenido: ${committed._sum.inventoryReadyQuantity ?? 0})`,
   );
 
   console.log("\nEscenario: se cancela el pedido B");
@@ -203,8 +201,8 @@ async function main() {
   const p2 = await prisma.pending.findUniqueOrThrow({ where: { id: c2.pending.id } });
 
   assert(
-    p1.inventoryReadyQuantity + p2.inventoryReadyQuantity === 5,
-    `entre los dos toman exactamente las 5 unidades (${p1.inventoryReadyQuantity} + ${p2.inventoryReadyQuantity})`,
+    p1.inventoryReadyQuantity + p2.inventoryReadyQuantity === 0,
+    `ninguno reclama el lote histórico bajo concurrencia (${p1.inventoryReadyQuantity} + ${p2.inventoryReadyQuantity})`,
   );
   const leftover = await prisma.productBatch.aggregate({
     where: { productId: product.id },
@@ -216,8 +214,8 @@ async function main() {
     _sum: { quantity: true },
   });
   assert(
-    (concurrentMissing._sum.quantity ?? 0) === 3,
-    `el faltante sigue siendo 3 bajo concurrencia (obtenido: ${concurrentMissing._sum.quantity ?? 0})`,
+    (concurrentMissing._sum.quantity ?? 0) === 8,
+    `el faltante conserva las 8 unidades bajo concurrencia (obtenido: ${concurrentMissing._sum.quantity ?? 0})`,
   );
 
   console.log("\nEscenario: facturar antes de que la mercancía esté cargada");

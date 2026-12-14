@@ -5,7 +5,8 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { prisma } from "@/lib/db/prisma";
 import { getSellableStock } from "@/server/services/product-batch.service";
 import { adjustBatchQuantity } from "@/server/services/inventory-adjustment.service";
-import { deliverPending, registerPending } from "@/server/services/pending.service";
+import { registerInventoryEntry } from "@/server/services/inventory-entry.service";
+import { deliverPending, registerPending, updatePending } from "@/server/services/pending.service";
 
 // --------------------------------------------------------------------------
 // Concurrency of the physical-total invariant (#332, JD-A-003/JD-B-001,
@@ -29,9 +30,11 @@ async function cleanup() {
   await prisma.notificationOutbox.deleteMany({ where: { recipientId: ownerId } });
   await prisma.pendingInventoryReservation.deleteMany({ where: { batch: { productId } } });
   await prisma.pendingDelivery.deleteMany({ where: { pending: { productId } } });
+  await prisma.inventoryAllocation.deleteMany({ where: { missingItem: { productId } } });
   await prisma.missingItem.deleteMany({ where: { productId } });
   await prisma.auditLog.deleteMany({ where: { userId: ownerId } });
   await prisma.operationalCommand.deleteMany({ where: { actorId: ownerId } });
+  await prisma.inventoryEntry.deleteMany({ where: { productId } });
   await prisma.productBatch.deleteMany({ where: { productId } });
   await prisma.pending.deleteMany({ where: { productId } });
 }
@@ -148,37 +151,121 @@ async function assertInvariant() {
   }
 }
 
+function registerWaitingPending(quantity: number) {
+  return registerPending({
+    productId,
+    quantity,
+    promisedAt: new Date(Date.now() + 86_400_000),
+    customerName: "Otro",
+    customerPhone: "3001234567",
+    createdById: ownerId,
+    idempotencyKey: randomUUID(),
+  });
+}
+
+/** Rejects if `promise` is still pending after `ms`: it is waiting on a lock. */
+function settlesWithin<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} did not settle within ${ms}ms`)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
 describe("orden de bloqueo de lotes", () => {
-  it(`entrega y alta del mismo producto a la vez, en ${ITERATIONS} vueltas: sin deadlock`, async () => {
+  // Explicit warehouse confirmation (S1-S2): registration no longer claims
+  // shelf stock, so it takes no batch lock at all and cannot join a lock cycle.
+  // The concurrency that used to sit at registration now sits at the explicit
+  // inventory entry, which allocates and reserves for the waiting pending while
+  // a delivery of the same product is blocked on a held batch.
+  it(`entrega, alta y entrada del mismo producto a la vez, en ${ITERATIONS} vueltas: sin deadlock`, async () => {
     for (let i = 0; i < ITERATIONS; i += 1) {
       const { later, sooner } = await invertedLots(3);
       const pendingId = await invoicedOnBoth(later.id, sooner.id);
 
-      // Forced interleaving: registration queues first on the sooner lot, then
-      // delivery arrives. A delivery that locked the later lot first (id
-      // order) would hold it while waiting for the sooner one, and the
-      // registration would then wait for the later one: a 40P01 cycle.
+      // Delivery queues on the held sooner lot.
       const hold = holdBatch(sooner.id);
       const holderPid = await hold.pid;
-      const registration = registerPending({
+      const delivery = deliverPending({ id: pendingId, quantity: 2, deliveredById: ownerId });
+      await waitForWaiters(holderPid, 1);
+
+      // Registration must not wait behind any batch lock: it claims nothing.
+      const { pending: waiting } = await settlesWithin(
+        registerWaitingPending(2),
+        10_000,
+        "registration",
+      );
+      const born = await prisma.pending.findUniqueOrThrow({ where: { id: waiting.id } });
+      expect(born.availabilityStatus).toBe("ESPERANDO");
+      expect(born.reservedInventoryQuantity).toBe(0);
+
+      // The explicit entry runs while the delivery is still blocked.
+      const entry = registerInventoryEntry({
         productId,
         quantity: 2,
-        promisedAt: new Date(Date.now() + 86_400_000),
-        customerName: "Otro",
-        customerPhone: "3001234567",
+        batchCode: `ENTRY-${randomUUID().slice(0, 6)}`,
+        expiresAt: new Date(Date.now() + 30 * 86_400_000),
         createdById: ownerId,
         idempotencyKey: randomUUID(),
       });
-      await waitForWaiters(holderPid, 1);
-      const delivery = deliverPending({ id: pendingId, quantity: 2, deliveredById: ownerId });
-      await waitForWaiters(holderPid, 2);
       hold.release();
       await hold.done;
 
-      const results = await Promise.allSettled([delivery, registration]);
+      const results = await Promise.allSettled([delivery, entry]);
 
       expect(results.filter(isDeadlock)).toHaveLength(0);
       expect(results.every((r) => r.status === "fulfilled")).toBe(true);
+      const covered = await prisma.pending.findUniqueOrThrow({ where: { id: waiting.id } });
+      expect(covered.inventoryReadyQuantity).toBe(2);
+      expect(covered.availabilityStatus).toBe("DISPONIBLE_COMPLETO");
+      await assertInvariant();
+      await cleanup();
+    }
+  });
+
+  // A quantity correction is not a warehouse event and must not queue behind
+  // an unrelated historical batch lock. Delivery still waits for the physical
+  // batch it consumes; the correction finishes independently, leaves the
+  // pending waiting and grows only its missing rail.
+  it(`entrega y corrección sin reclamo histórico, en ${ITERATIONS} vueltas: sin deadlock`, async () => {
+    for (let i = 0; i < ITERATIONS; i += 1) {
+      const { later, sooner } = await invertedLots(3);
+      const pendingId = await invoicedOnBoth(later.id, sooner.id);
+      const { pending: waiting } = await registerWaitingPending(1);
+
+      const hold = holdBatch(sooner.id);
+      const holderPid = await hold.pid;
+      const correction = await settlesWithin(
+        updatePending({
+          id: waiting.id,
+          productId,
+          quantity: 2,
+          promisedAt: waiting.promisedAt,
+          protectedFields: { state: "valid", values: { customerName: "Otro", customerPhone: "3001234567" } },
+          manualSellerNameSent: false,
+          expectedUpdatedAt: waiting.updatedAt,
+          actorId: ownerId,
+          canManageAll: true,
+          canEditAll: true,
+          canOrder: true,
+        }),
+        10_000,
+        "correction without historical claim",
+      );
+      expect(correction.outcome).toBe("UPDATED");
+      const corrected = await prisma.pending.findUniqueOrThrow({ where: { id: waiting.id } });
+      expect(corrected.inventoryReadyQuantity).toBe(0);
+      expect(corrected.reservedInventoryQuantity).toBe(0);
+      expect(corrected.availabilityStatus).toBe("ESPERANDO");
+
+      const delivery = deliverPending({ id: pendingId, quantity: 2, deliveredById: ownerId });
+      await waitForWaiters(holderPid, 1);
+      hold.release();
+      await hold.done;
+      const result = await delivery;
+
+      expect(result.rejection).toBeNull();
+      expect(result.pending?.status).toBe("ENTREGADO");
       await assertInvariant();
       await cleanup();
     }
