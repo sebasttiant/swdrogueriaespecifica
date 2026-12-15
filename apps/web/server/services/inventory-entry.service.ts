@@ -120,6 +120,18 @@ export type RegisterInventoryEntryInput = {
     reason: PendingIdentityDeferral;
     note?: string;
   };
+  /**
+   * El faltante que bodega ELIGIÓ en Abastecimiento al tocar "Cargar entrada".
+   *
+   * Presente, la entrada va a ESA fila y solo a esa: se valida bajo candado y,
+   * si no puede recibir —no existe, es informativa, es de otro producto, ya se
+   * cerró o su pendiente terminó—, la entrada entera se rechaza. Antes este
+   * dato viajaba desde el formulario y el servidor lo ignoraba: el reparto FIFO
+   * le daba la caja al faltante más viejo del producto, de OTRO cliente.
+   *
+   * Ausente, se conserva el reparto FIFO por producto.
+   */
+  missingItemId?: string;
 };
 
 export type RegisterInventoryEntryDependencies = {
@@ -284,6 +296,135 @@ export class ProductVersionConflictError extends Error {
   }
 }
 
+/**
+ * Por qué el faltante elegido no puede recibir esta entrada.
+ *
+ * - `not_found`: la fila no existe.
+ * - `informational`: no está ligada a un pendiente de cliente (`originId` nulo);
+ *   nadie espera esa mercadería, así que la entrada no se le imputa.
+ * - `product_mismatch`: es de otro producto que el de la entrada.
+ * - `closed`: ya está RECIBIDO o CANCELADO.
+ * - `stale`: sigue abierta pero ya no espera nada —su pendiente terminó o no le
+ *   queda cantidad por recibir—. La pantalla la mostró con un estado viejo.
+ */
+export type MissingItemTargetRejection =
+  | "not_found"
+  | "informational"
+  | "product_mismatch"
+  | "closed"
+  | "stale";
+
+/**
+ * El faltante elegido en Abastecimiento no puede recibir la entrada.
+ *
+ * Se rechaza la entrada ENTERA en vez de repartirla FIFO: repartirla le daría
+ * la caja a otro cliente en silencio, que es exactamente el error que este
+ * control existe para impedir. El mensaje no lleva el id: lo que la persona
+ * necesita es volver a la fila, no transcribir un cuid.
+ */
+export class MissingItemTargetError extends Error {
+  constructor(
+    readonly reason: MissingItemTargetRejection,
+    readonly missingItemId: string,
+  ) {
+    super(`selected missing item cannot receive this entry: ${reason}`);
+  }
+}
+
+const OPEN_MISSING_STATUSES = new Set(["FALTANTE", "PEDIDO", "EN_BODEGA"]);
+const TERMINAL_PENDING_STATUSES = new Set(["ENTREGADO", "CANCELADO", "CLOSED_PARTIAL"]);
+
+type AllocationCandidate = {
+  id: string;
+  quantity: number;
+  orderedQuantity: number | null;
+  receivedQuantity: number;
+  originId: string | null;
+};
+
+/**
+ * Valida y BLOQUEA el faltante elegido, en el mismo orden de candados que el
+ * reparto FIFO: pendiente de origen → faltante.
+ *
+ * La primera lectura va sin candado y solo sirve para saber qué pendiente
+ * bloquear (`originId` no cambia nunca). Todo lo que decide se vuelve a leer
+ * BAJO candado: una corrección que canceló la fila mientras esperábamos ya no
+ * la deja recibir.
+ */
+async function lockSelectedMissingItem(
+  tx: Prisma.TransactionClient,
+  missingItemId: string,
+  productId: string,
+): Promise<AllocationCandidate> {
+  const target = await tx.missingItem.findUnique({
+    where: { id: missingItemId },
+    select: { id: true, productId: true, originId: true },
+  });
+  if (!target) throw new MissingItemTargetError("not_found", missingItemId);
+  if (!target.originId) throw new MissingItemTargetError("informational", missingItemId);
+  if (target.productId !== productId) {
+    throw new MissingItemTargetError("product_mismatch", missingItemId);
+  }
+
+  const [pending] = await tx.$queryRaw<Array<{ id: string; status: string }>>`SELECT id, status::text AS status FROM pendings WHERE id = ${target.originId} FOR UPDATE`;
+  const [locked] = await tx.$queryRaw<Array<AllocationCandidate & { productId: string; status: string }>>`SELECT id, quantity, "orderedQuantity", "receivedQuantity", "originId", "productId", status::text AS status FROM missing_items WHERE id = ${missingItemId} FOR UPDATE`;
+
+  if (!locked) throw new MissingItemTargetError("not_found", missingItemId);
+  if (locked.productId !== productId) {
+    throw new MissingItemTargetError("product_mismatch", missingItemId);
+  }
+  if (!OPEN_MISSING_STATUSES.has(locked.status)) {
+    throw new MissingItemTargetError("closed", missingItemId);
+  }
+  if (
+    !pending ||
+    locked.originId !== pending.id ||
+    TERMINAL_PENDING_STATUSES.has(pending.status) ||
+    locked.receivedQuantity >= locked.quantity
+  ) {
+    throw new MissingItemTargetError("stale", missingItemId);
+  }
+  return locked;
+}
+
+/**
+ * Candidatos del reparto FIFO por producto, ya bloqueados.
+ *
+ * Los pendientes de origen se bloquean ANTES que sus faltantes. Antes era al
+ * revés (faltante con FOR UPDATE y después el UPDATE del pendiente), y una
+ * corrección que cambia el producto —que toma el pendiente y después el
+ * faltante— formaba un ciclo con esta transacción: 40P01 en cada cruce.
+ *
+ * La lectura de los candidatos va sin candado; el FOR UPDATE es sobre los
+ * pendientes, en orden de id para que dos recepciones no se crucen entre sí.
+ *
+ * FIFO cuantitativo: se bloquean los faltantes del producto y cada unidad de
+ * esta entrada queda ligada a exactamente un faltante. Los parciales quedan
+ * registrados, nunca se salta una necesidad sin consumir cantidad. SOLO
+ * faltantes ligados a una venta: uno informativo (`originId` nulo) no tiene a
+ * nadie esperando y no puede quedarse con stock de un pendiente.
+ *
+ * Se releen DESPUÉS de tener los pendientes, y el FOR UPDATE reevalúa el
+ * filtro sobre la versión confirmada: un faltante que una corrección canceló
+ * mientras esperábamos ya no entra. Solo entran los de pendientes que YA están
+ * bloqueados (`lockedOrigins`), así que nunca se bloquea un pendiente después
+ * de un faltante. No se pierde ninguno: el producto está bloqueado con FOR
+ * UPDATE desde arriba, y cualquier fila nueva que lo referencie —un pendiente o
+ * un faltante— necesita un KEY SHARE sobre él, así que no puede nacer en la
+ * ventana; y ningún faltante vuelve a un estado abierto.
+ */
+async function lockFifoCandidates(
+  tx: Prisma.TransactionClient,
+  productId: string,
+): Promise<AllocationCandidate[]> {
+  const lockedOrigins = (
+    await tx.$queryRaw<Array<{ id: string }>>`SELECT p.id FROM pendings p WHERE p.id IN (SELECT m."originId" FROM missing_items m WHERE m."productId" = ${productId} AND m.status IN ('FALTANTE', 'PEDIDO', 'EN_BODEGA') AND m."originId" IS NOT NULL AND m."receivedQuantity" < m.quantity) ORDER BY p.id FOR UPDATE`
+  ).map((row) => row.id);
+  // Plantilla etiquetada de Prisma: cada `${...}` viaja como parámetro, no como texto SQL.
+  const candidates = await tx.$queryRaw<AllocationCandidate[]>`SELECT id, quantity, "orderedQuantity", "receivedQuantity", "originId" FROM missing_items WHERE "productId" = ${productId} AND status IN ('FALTANTE', 'PEDIDO', 'EN_BODEGA') AND "originId" = ANY(${lockedOrigins}::text[]) AND "receivedQuantity" < CASE WHEN "originId" IS NULL THEN COALESCE("orderedQuantity", quantity) ELSE quantity END ORDER BY "createdAt" ASC, id ASC FOR UPDATE`;
+  return candidates;
+}
+
 export class LaboratoryNameResolutionError extends Error {
   readonly requestedName: string;
 
@@ -317,6 +458,9 @@ function requestFingerprint(data: RegisterInventoryEntryInput): string {
           identityExceptionNote: data.identityException.note?.trim() || null,
         }
       : {}),
+    // Mismo criterio: reusar la clave con OTRO faltante elegido es otra entrada,
+    // y sin faltante elegido la huella queda byte a byte como antes.
+    ...(data.missingItemId ? { missingItemId: data.missingItemId } : {}),
   });
 }
 
@@ -328,7 +472,8 @@ function isUniqueConstraint(error: unknown): error is { code: string } {
  * Registra una entrada de inventario de forma atómica:
  * 1. Upsert del lote físico (ProductBatch) por (productId, batchCode).
  * 2. Inserción del registro de ledger (InventoryEntry).
- * 3. Cierre FIFO de faltantes abiertos para el producto (closeMissingItemsByEntry).
+ * 3. Imputación al faltante ELEGIDO en Abastecimiento (`missingItemId`) o, sin
+ *    faltante elegido, reparto FIFO de los faltantes abiertos del producto.
  *
  * Si cualquiera de las tres escrituras falla, Prisma revierte todo.
  */
@@ -566,40 +711,22 @@ export async function registerInventoryEntry(
     }
 
     // Compatibilidad segura con recepciones heredadas que no traen operation id.
-    if (!data.idempotencyKey) {
+    // Un faltante elegido NUNCA toma este camino: el cierre heredado es FIFO por
+    // producto y volvería a ignorar la fila que bodega eligió.
+    if (!data.idempotencyKey && !data.missingItemId) {
       const closedIds = await closeMissingItemsByEntry(tx, { productId: data.productId, availableQuantity: data.quantity });
       await markReportsReceivedByMissingItemIds(tx, closedIds);
       return { entry, allocatedMissingCount: closedIds.length, closedMissingCount: closedIds.length, idempotent: false, product };
     }
     // ORDEN DE CANDADOS: productos → lotes → PENDIENTES → faltantes → reservas.
+    // Los dos caminos lo respetan: pendiente de origen primero, faltante después.
     //
-    // Los pendientes de origen se bloquean ANTES que sus faltantes. Antes era al
-    // revés (faltante con FOR UPDATE y después el UPDATE del pendiente), y una
-    // corrección que cambia el producto —que toma el pendiente y después el
-    // faltante— formaba un ciclo con esta transacción: 40P01 en cada cruce.
-    //
-    // La lectura de los candidatos va sin candado; el FOR UPDATE es sobre los
-    // pendientes, en orden de id para que dos recepciones no se crucen entre sí.
-    const lockedOrigins = (
-      await tx.$queryRaw<Array<{ id: string }>>`SELECT p.id FROM pendings p WHERE p.id IN (SELECT m."originId" FROM missing_items m WHERE m."productId" = ${data.productId} AND m.status IN ('FALTANTE', 'PEDIDO', 'EN_BODEGA') AND m."originId" IS NOT NULL AND m."receivedQuantity" < m.quantity) ORDER BY p.id FOR UPDATE`
-    ).map((row) => row.id);
-    // FIFO cuantitativo: se bloquean los faltantes del producto y cada unidad de
-    // esta entrada queda ligada a exactamente un faltante. Los parciales quedan
-    // registrados, nunca se salta una necesidad sin consumir cantidad.
-    // SOLO faltantes ligados a una venta: uno informativo (`originId` nulo) no
-    // tiene a nadie esperando y no puede quedarse con stock de un pendiente.
-    //
-    // Se releen DESPUÉS de tener los pendientes, y el FOR UPDATE reevalúa el
-    // filtro sobre la versión confirmada: un faltante que una corrección canceló
-    // mientras esperábamos ya no entra. Solo entran los de pendientes que YA
-    // están bloqueados (`lockedOrigins`), así que nunca se bloquea un pendiente
-    // después de un faltante. No se pierde ninguno: el producto está bloqueado
-    // con FOR UPDATE desde arriba, y cualquier fila nueva que lo referencie —un
-    // pendiente o un faltante— necesita un KEY SHARE sobre él, así que no puede
-    // nacer en la ventana; y ningún faltante vuelve a un estado abierto.
-    const rows = await tx.$queryRaw<Array<{
-      id: string; quantity: number; orderedQuantity: number | null; receivedQuantity: number; originId: string | null;
-    }>>`SELECT id, quantity, "orderedQuantity", "receivedQuantity", "originId" FROM missing_items WHERE "productId" = ${data.productId} AND status IN ('FALTANTE', 'PEDIDO', 'EN_BODEGA') AND "originId" = ANY(${lockedOrigins}::text[]) AND "receivedQuantity" < CASE WHEN "originId" IS NULL THEN COALESCE("orderedQuantity", quantity) ELSE quantity END ORDER BY "createdAt" ASC, id ASC FOR UPDATE`;
+    // Con faltante ELEGIDO no hay reparto: va a esa fila o la entrada se
+    // rechaza, y el sobrante queda vendible en el lote. El FIFO por producto es
+    // solo para entradas que no nacieron de una fila de Abastecimiento.
+    const rows: AllocationCandidate[] = data.missingItemId
+      ? [await lockSelectedMissingItem(tx, data.missingItemId, data.productId)]
+      : await lockFifoCandidates(tx, data.productId);
     let remaining = data.quantity;
     let allocatedMissingCount = 0;
     const closedMissingIds: string[] = [];

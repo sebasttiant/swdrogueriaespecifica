@@ -19,6 +19,7 @@ const {
   BatchExpiryConflictError,
   LaboratoryEvidenceConflictError,
   LaboratoryNameResolutionError,
+  MissingItemTargetError,
   ProductIdentityExceptionNotApplicableError,
   ProductIdentityRequiredError,
   ProductNotFoundError,
@@ -52,6 +53,14 @@ const {
     constructor(requestedName: string) {
       super("laboratory name resolved to a different laboratory");
       this.requestedName = requestedName;
+    }
+  },
+  MissingItemTargetError: class extends Error {
+    constructor(
+      readonly reason: "not_found" | "informational" | "product_mismatch" | "closed" | "stale",
+      readonly missingItemId: string,
+    ) {
+      super(`selected missing item cannot receive this entry: ${reason}`);
     }
   },
   ProductNotFoundError: class extends Error {
@@ -101,6 +110,7 @@ vi.mock("@/server/services/inventory-entry.service", () => ({
   BatchExpiryConflictError,
   LaboratoryEvidenceConflictError,
   LaboratoryNameResolutionError,
+  MissingItemTargetError,
   ProductIdentityExceptionNotApplicableError,
   ProductIdentityRequiredError,
   ProductNotFoundError,
@@ -537,6 +547,81 @@ describe("createInventoryEntryAction · el producto cambió en el medio", () => 
 
     expect(result.ok).toBe(false);
     expect(result.error).toContain("ya no está disponible");
+  });
+});
+
+// --------------------------------------------------------------------------
+// La entrada lanzada desde una fila de Abastecimiento.
+//
+// El formulario ya mandaba el `missingItemId` de la fila elegida, pero la action
+// no lo leía: el servicio repartía FIFO y el faltante más viejo —de otro
+// cliente— se quedaba con la mercadería. Ahora viaja al servicio, que lo valida.
+// --------------------------------------------------------------------------
+describe("createInventoryEntryAction · faltante elegido", () => {
+  it("le pasa al servicio el faltante elegido en Abastecimiento", async () => {
+    const result = await createInventoryEntryAction(
+      PREV,
+      formData({ missingItemId: "missing-elegido" }),
+    );
+
+    expect(result.ok).toBe(true);
+    expect(registerInventoryEntry).toHaveBeenCalledWith(
+      expect.objectContaining({ missingItemId: "missing-elegido" }),
+    );
+  });
+
+  it("sin faltante elegido no inventa uno (reparto FIFO)", async () => {
+    await createInventoryEntryAction(PREV, formData());
+    await createInventoryEntryAction(PREV, formData({ missingItemId: "   " }));
+
+    for (const [input] of registerInventoryEntry.mock.calls) {
+      expect(input).not.toHaveProperty("missingItemId");
+    }
+  });
+
+  it("rechaza un faltante elegido malformado sin llamar al servicio", async () => {
+    const result = await createInventoryEntryAction(
+      PREV,
+      formData({ missingItemId: "x".repeat(200) }),
+    );
+
+    expect(result.ok).toBe(false);
+    expect(registerInventoryEntry).not.toHaveBeenCalled();
+  });
+
+  it("audita contra qué faltante se registró la entrada", async () => {
+    await createInventoryEntryAction(PREV, formData({ missingItemId: "missing-elegido" }));
+
+    expect(recordAudit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: "entry.create",
+        after: expect.objectContaining({ missingItemId: "missing-elegido" }),
+      }),
+    );
+  });
+
+  it.each([
+    ["not_found", /ya no existe/i],
+    ["informational", /no está ligado a un pendiente/i],
+    ["product_mismatch", /otro producto/i],
+    ["closed", /ya fue recibido o cancelado/i],
+    ["stale", /ya no espera mercadería/i],
+  ] as const)("traduce el rechazo %s sin auditar ni revalidar", async (reason, message) => {
+    registerInventoryEntry.mockRejectedValue(
+      new MissingItemTargetError(reason, "missing-elegido"),
+    );
+
+    const result = await createInventoryEntryAction(
+      PREV,
+      formData({ missingItemId: "missing-elegido" }),
+    );
+
+    expect(result.ok).toBe(false);
+    expect(result.error).toMatch(message);
+    expect(result.error).toMatch(/Abastecimiento/);
+    expect(result.error).not.toContain("missing-elegido");
+    expect(recordAudit).not.toHaveBeenCalled();
+    expect(revalidatePath).not.toHaveBeenCalled();
   });
 });
 
