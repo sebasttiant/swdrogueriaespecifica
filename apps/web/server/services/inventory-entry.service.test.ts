@@ -6,7 +6,7 @@ const { prismaMock, tx } = vi.hoisted(() => {
     productBatch: { upsert: vi.fn(), update: vi.fn() },
     inventoryEntry: { create: vi.fn() },
     inventoryAllocation: { create: vi.fn() },
-    missingItem: { update: vi.fn() },
+    missingItem: { update: vi.fn(), findUnique: vi.fn() },
     pending: { findUnique: vi.fn(), findUniqueOrThrow: vi.fn(), update: vi.fn() },
     // La entrada exige que el producto tenga SKU antes de escribir nada. El
     // doble responde uno identificado por defecto: estos casos vienen a probar
@@ -65,6 +65,7 @@ import {
   BatchExpiryConflictError,
   IdempotencyPayloadConflictError,
   LaboratoryEvidenceConflictError,
+  MissingItemTargetError,
   registerInventoryEntry,
   getInventoryEntries,
 } from "./inventory-entry.service";
@@ -562,6 +563,194 @@ describe("registerInventoryEntry · laboratorio recibido", () => {
       entry: { id: "entry_existing", requestFingerprint: fingerprint },
       idempotent: true,
     }));
+  });
+});
+
+// --------------------------------------------------------------------------
+// La entrada lanzada desde UNA fila de Abastecimiento va a ESA fila.
+//
+// El formulario viaja con el `missingItemId` de la fila que bodega eligió. Antes
+// el servidor lo ignoraba y repartía FIFO: el faltante más viejo del producto
+// —de otro cliente— se quedaba con las unidades y el elegido seguía esperando.
+// Ahora el elegido se valida bajo candado y recibe; si no se puede recibir, la
+// entrada entera se rechaza y la transacción no deja nada escrito.
+//
+// Secuencia de lecturas del camino dirigido: la fila elegida sin candado (para
+// saber qué pendiente bloquear), el pendiente con FOR UPDATE y, después, el
+// faltante con FOR UPDATE — el mismo orden de candados que el reparto FIFO.
+// --------------------------------------------------------------------------
+describe("registerInventoryEntry · faltante elegido en Abastecimiento", () => {
+  const TARGETED = { ...BASE_INPUT, quantity: 3, idempotencyKey: "target-1", missingItemId: "missing-target" };
+
+  function targetRow(overrides: Record<string, unknown> = {}) {
+    return {
+      id: "missing-target",
+      productId: "prod_1",
+      originId: "pending-target",
+      status: "PEDIDO",
+      quantity: 3,
+      orderedQuantity: null,
+      receivedQuantity: 0,
+      ...overrides,
+    };
+  }
+
+  function arrange(options: {
+    unlocked?: Record<string, unknown> | null;
+    pending?: Record<string, unknown> | null;
+    locked?: Record<string, unknown> | null;
+  } = {}) {
+    const unlocked = options.unlocked === undefined ? targetRow() : options.unlocked;
+    tx.missingItem.findUnique.mockResolvedValue(unlocked);
+    // `clearAllMocks` no vacía las respuestas `Once` que un rechazo temprano no
+    // consumió: sin este reset se filtrarían al caso siguiente.
+    tx.$queryRaw.mockReset();
+    tx.$queryRaw.mockResolvedValue([]);
+    tx.$queryRaw
+      .mockResolvedValueOnce(
+        options.pending === null ? [] : [{ id: "pending-target", status: "PENDIENTE", ...options.pending }],
+      )
+      .mockResolvedValueOnce(options.locked === null ? [] : [targetRow(options.locked ?? {})]);
+    tx.pending.findUniqueOrThrow.mockResolvedValue({ quantity: 3, inventoryReadyQuantity: 0, reservedInventoryQuantity: 0 });
+  }
+
+  async function rejection(input = TARGETED): Promise<MissingItemTargetError> {
+    const error = await registerInventoryEntry(input).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(MissingItemTargetError);
+    expect(tx.inventoryAllocation.create).not.toHaveBeenCalled();
+    expect(tx.pending.update).not.toHaveBeenCalled();
+    expect(reserveBatchForPending).not.toHaveBeenCalled();
+    return error as MissingItemTargetError;
+  }
+
+  it("asigna al faltante elegido, no al más viejo del producto", async () => {
+    arrange();
+
+    const result = await registerInventoryEntry(TARGETED);
+
+    expect(result.allocatedMissingCount).toBe(1);
+    expect(tx.inventoryAllocation.create).toHaveBeenCalledOnce();
+    expect(tx.inventoryAllocation.create).toHaveBeenCalledWith({ data: {
+      inventoryEntryId: "entry_1", missingItemId: "missing-target", pendingId: "pending-target", quantity: 3,
+    }});
+    expect(reserveBatchForPending).toHaveBeenCalledWith(tx, "pending-target", "batch_1", 3);
+    // Ninguna lectura FIFO por producto: el reparto no buscó otros candidatos.
+    const sqls = tx.$queryRaw.mock.calls.map((call) => (call[0] as readonly string[]).join("?"));
+    expect(sqls.some((text) => text.includes("m.\"productId\" ="))).toBe(false);
+    expect(sqls.some((text) => text.includes("ANY("))).toBe(false);
+  });
+
+  it("el sobrante queda vendible: con faltante elegido no hay reparto FIFO", async () => {
+    arrange();
+
+    const result = await registerInventoryEntry({ ...TARGETED, quantity: 5 });
+
+    expect(result.allocatedMissingCount).toBe(1);
+    expect(tx.inventoryAllocation.create).toHaveBeenCalledOnce();
+    expect(tx.inventoryAllocation.create).toHaveBeenCalledWith({ data: expect.objectContaining({
+      missingItemId: "missing-target", quantity: 3,
+    })});
+    expect(markReportsReceivedByMissingItemIds).toHaveBeenCalledWith(tx, ["missing-target"]);
+  });
+
+  it("bloquea el pendiente del faltante elegido antes que el faltante", async () => {
+    arrange();
+
+    await registerInventoryEntry(TARGETED);
+
+    const sqls = tx.$queryRaw.mock.calls.map((call) => (call[0] as readonly string[]).join("?"));
+    const pendingAt = sqls.findIndex((text) => /FROM pendings[\s\S]*FOR UPDATE/.test(text));
+    const missingAt = sqls.findIndex((text) => /FROM missing_items[\s\S]*FOR UPDATE/.test(text));
+    expect(pendingAt).toBeGreaterThanOrEqual(0);
+    expect(missingAt).toBeGreaterThan(pendingAt);
+  });
+
+  it("RECHAZA un faltante que no existe", async () => {
+    arrange({ unlocked: null });
+
+    expect((await rejection()).reason).toBe("not_found");
+  });
+
+  it("RECHAZA un faltante informativo (sin pendiente de cliente)", async () => {
+    arrange({ unlocked: targetRow({ originId: null }) });
+
+    expect((await rejection()).reason).toBe("informational");
+  });
+
+  it("RECHAZA un faltante de OTRO producto", async () => {
+    arrange({ unlocked: targetRow({ productId: "prod_otro" }) });
+
+    expect((await rejection()).reason).toBe("product_mismatch");
+  });
+
+  it.each(["RECIBIDO", "CANCELADO"])("RECHAZA un faltante %s", async (status) => {
+    arrange({ locked: { status } });
+
+    expect((await rejection()).reason).toBe("closed");
+  });
+
+  it("RECHAZA un faltante que se cerró mientras se esperaba el candado", async () => {
+    // Sin candado se leyó abierto; bajo candado, una corrección ya lo canceló.
+    arrange({ locked: { status: "CANCELADO" } });
+
+    expect((await rejection()).reason).toBe("closed");
+  });
+
+  it.each(["ENTREGADO", "CANCELADO", "CLOSED_PARTIAL"])(
+    "RECHAZA un faltante abierto cuyo pendiente ya está %s (vencido)",
+    async (status) => {
+      arrange({ pending: { status } });
+
+      expect((await rejection()).reason).toBe("stale");
+    },
+  );
+
+  it("RECHAZA un faltante abierto sin cantidad por recibir (vencido)", async () => {
+    arrange({ locked: { receivedQuantity: 3 } });
+
+    expect((await rejection()).reason).toBe("stale");
+  });
+
+  it("el rechazo no expone el id interno en el mensaje", async () => {
+    arrange({ unlocked: null });
+
+    const error = await rejection();
+    expect(error.message).not.toContain("missing-target");
+    expect(error.missingItemId).toBe("missing-target");
+  });
+
+  it("sin faltante elegido conserva el reparto FIFO por producto", async () => {
+    await registerInventoryEntry({ ...BASE_INPUT, idempotencyKey: "fifo-sin-objetivo" });
+
+    expect(tx.missingItem.findUnique).not.toHaveBeenCalled();
+    const sqls = tx.$queryRaw.mock.calls.map((call) => (call[0] as readonly string[]).join("?"));
+    expect(sqls.some((text) => text.startsWith("SELECT p.id FROM pendings p WHERE p.id IN"))).toBe(true);
+  });
+
+  it("un faltante elegido nunca toma el camino heredado, aunque falte la clave", async () => {
+    arrange();
+    const { idempotencyKey: _sinClave, ...sinClave } = TARGETED;
+
+    await registerInventoryEntry(sinClave);
+
+    expect(closeMissingItemsByEntry).not.toHaveBeenCalled();
+    expect(tx.inventoryAllocation.create).toHaveBeenCalledWith({ data: expect.objectContaining({
+      missingItemId: "missing-target",
+    })});
+  });
+
+  it("el faltante elegido entra en el fingerprint; sin él la huella no cambia", async () => {
+    arrange();
+    await registerInventoryEntry(TARGETED);
+    const targeted = vi.mocked(createInventoryEntry).mock.calls[0]![1].requestFingerprint;
+    expect(targeted).toContain("missing-target");
+
+    vi.mocked(findInventoryEntryByIdempotencyKey).mockResolvedValue({
+      id: "entry_existing",
+      requestFingerprint: targeted,
+    } as never);
+    await expect(registerInventoryEntry({ ...TARGETED, missingItemId: "otro-faltante" }))
+      .rejects.toBeInstanceOf(IdempotencyPayloadConflictError);
   });
 });
 

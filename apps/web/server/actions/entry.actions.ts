@@ -1,6 +1,7 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
+import { z } from "zod";
 
 import { requireCapability } from "@/lib/auth/require-role";
 import { AUDIT_ACTIONS, AUDIT_MODULES } from "@/lib/constants/audit";
@@ -12,6 +13,8 @@ import {
   BatchExpiryConflictError,
   LaboratoryEvidenceConflictError,
   LaboratoryNameResolutionError,
+  MissingItemTargetError,
+  type MissingItemTargetRejection,
   ProductIdentityExceptionNotApplicableError,
   ProductIdentityRequiredError,
   ProductNotFoundError,
@@ -83,6 +86,40 @@ function conflictMessage(error: ProductVersionConflictError): string {
   return `Los datos de "${product.name}" cambiaron mientras registrabas la entrada. Presentación actual: ${product.unit}. Verifica el SKU y la presentación contra la caja antes de confirmar.`;
 }
 
+/**
+ * El faltante elegido en Abastecimiento, tal como lo manda el formulario.
+ *
+ * Ausente o en blanco es "no vino de una fila": la entrada reparte FIFO. Un
+ * valor que no puede ser un id se rechaza antes de tocar nada; si es un id, el
+ * servicio decide bajo candado si esa fila puede recibir.
+ */
+const selectedMissingItemSchema = z
+  .string()
+  .trim()
+  .max(64)
+  .optional()
+  .transform((value) => (value && value.length > 0 ? value : undefined));
+
+/**
+ * Por qué la fila elegida no puede recibir, dicho para quien tiene la caja.
+ *
+ * Nunca lleva el id: lo que sirve es volver a Abastecimiento y elegir la fila
+ * correcta. Y no se reparte la entrada a otro cliente para "salvarla": eso es
+ * exactamente lo que este rechazo existe para impedir.
+ */
+const MISSING_TARGET_MESSAGES = {
+  not_found:
+    "El faltante que elegiste ya no existe. No se registró nada: volvé a Abastecimiento y cargá la entrada desde la fila actual.",
+  informational:
+    "El faltante que elegiste no está ligado a un pendiente de cliente. No se registró nada: volvé a Abastecimiento y cargá la entrada desde la fila del pedido del cliente.",
+  product_mismatch:
+    "El faltante que elegiste es de otro producto. No se registró nada: volvé a Abastecimiento y cargá la entrada desde la fila de este producto.",
+  closed:
+    "El faltante que elegiste ya fue recibido o cancelado. No se registró nada: actualizá Abastecimiento antes de cargar la entrada.",
+  stale:
+    "El faltante que elegiste ya no espera mercadería (su pendiente cambió o terminó). No se registró nada: actualizá Abastecimiento antes de cargar la entrada.",
+} satisfies Record<MissingItemTargetRejection, string>;
+
 export async function createInventoryEntryAction(
   _prev: EntryFormState,
   formData: FormData,
@@ -110,9 +147,16 @@ export async function createInventoryEntryAction(
     displayedPresentation: formData.get("displayedPresentation") ?? undefined,
   });
 
-  if (!parsed.success) {
+  // Va aparte del esquema del formulario: es el ORIGEN de la entrada (la fila
+  // de Abastecimiento), no un dato de la mercadería.
+  const selectedMissingItem = selectedMissingItemSchema.safeParse(
+    formData.get("missingItemId") ?? undefined,
+  );
+
+  if (!parsed.success || !selectedMissingItem.success) {
     return { error: "Revisá los datos de la entrada.", ok: false };
   }
+  const missingItemId = selectedMissingItem.data;
 
   // El nombre del laboratorio viaja CRUDO al servicio. Bodega escribe un nombre
   // y manda; no tiene por qué saber que atrás hay un catálogo.
@@ -146,6 +190,7 @@ export async function createInventoryEntryAction(
       ...entryData,
       createdById: session.user.id,
       identityException,
+      ...(missingItemId ? { missingItemId } : {}),
     });
 
     allocatedMissingCount = result.allocatedMissingCount;
@@ -190,6 +235,9 @@ export async function createInventoryEntryAction(
         receivedLaboratoryId: entryData.receivedLaboratoryId ?? null,
         receivedLaboratoryName: entryData.receivedLaboratoryName ?? null,
         identityExceptionReason: identityException?.reason ?? null,
+        // La fila de Abastecimiento desde la que se lanzó, o `null` si la
+        // entrada se repartió FIFO.
+        missingItemId: missingItemId ?? null,
       },
       context,
     });
@@ -216,6 +264,9 @@ export async function createInventoryEntryAction(
     // crea inventario que después nadie puede cuadrar contra Orion. El mensaje
     // nombra el producto y dice DÓNDE resolverlo — quien recibe la caja tiene el
     // código impreso encima y puede completarlo ahora mismo.
+    if (error instanceof MissingItemTargetError) {
+      return { error: MISSING_TARGET_MESSAGES[error.reason], ok: false };
+    }
     if (error instanceof ProductNotFoundError) {
       return {
         error: "El producto ya no está disponible. Actualiza la pantalla y vuelve a elegirlo.",

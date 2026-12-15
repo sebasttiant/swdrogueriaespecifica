@@ -3,7 +3,10 @@ import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 
 import { prisma } from "@/lib/db/prisma";
-import { registerInventoryEntry } from "@/server/services/inventory-entry.service";
+import {
+  MissingItemTargetError,
+  registerInventoryEntry,
+} from "@/server/services/inventory-entry.service";
 
 // --------------------------------------------------------------------------
 // La entrada de inventario NO recibe faltantes INFORMATIVOS.
@@ -31,6 +34,7 @@ import { registerInventoryEntry } from "@/server/services/inventory-entry.servic
 // --------------------------------------------------------------------------
 
 let productId = "";
+let otherProductId = "";
 let sellerId = "";
 
 beforeAll(async () => {
@@ -43,20 +47,26 @@ beforeAll(async () => {
     data: { orionCode: `ORN-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, code: `MAN-${Date.now()}`, name: "Amoxicilina 500mg", unit: "unidad" },
   });
   productId = product.id;
+
+  const other = await prisma.product.create({
+    data: { orionCode: `ORN-OTRO-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, code: `OTR-${Date.now()}`, name: "Ibuprofeno 400mg", unit: "unidad" },
+  });
+  otherProductId = other.id;
 });
 
 afterEach(async () => {
+  const products = [productId, otherProductId];
   await prisma.notificationOutbox.deleteMany({ where: { recipientId: sellerId } });
-  await prisma.pendingInventoryReservation.deleteMany({ where: { batch: { productId } } });
-  await prisma.inventoryAllocation.deleteMany({ where: { missingItem: { productId } } });
-  await prisma.missingItem.deleteMany({ where: { productId } });
-  await prisma.inventoryEntry.deleteMany({ where: { productId } });
-  await prisma.productBatch.deleteMany({ where: { productId } });
-  await prisma.pending.deleteMany({ where: { productId } });
+  await prisma.pendingInventoryReservation.deleteMany({ where: { batch: { productId: { in: products } } } });
+  await prisma.inventoryAllocation.deleteMany({ where: { missingItem: { productId: { in: products } } } });
+  await prisma.missingItem.deleteMany({ where: { productId: { in: products } } });
+  await prisma.inventoryEntry.deleteMany({ where: { productId: { in: products } } });
+  await prisma.productBatch.deleteMany({ where: { productId: { in: products } } });
+  await prisma.pending.deleteMany({ where: { productId: { in: products } } });
 });
 
 afterAll(async () => {
-  await prisma.product.deleteMany({ where: { id: productId } });
+  await prisma.product.deleteMany({ where: { id: { in: [productId, otherProductId] } } });
   await prisma.user.deleteMany({ where: { id: sellerId } });
 });
 
@@ -80,23 +90,44 @@ function createManualMissingItem(orderedQuantity: number, createdAt?: Date) {
 }
 
 /** Un pendiente de cliente con su faltante ligado, como lo deja `registerPending`. */
-async function createSaleLinkedMissingItem(quantity: number) {
+async function createSaleLinkedMissingItem(
+  quantity: number,
+  options: {
+    createdAt?: Date;
+    productId?: string;
+    missingStatus?: "FALTANTE" | "PEDIDO" | "EN_BODEGA" | "RECIBIDO" | "CANCELADO";
+    pendingStatus?: "PENDIENTE" | "ENTREGADO" | "CANCELADO" | "CLOSED_PARTIAL";
+  } = {},
+) {
+  const owner = options.productId ?? productId;
+  const createdAt = options.createdAt ? { createdAt: options.createdAt } : {};
   const pending = await prisma.pending.create({
     data: {
-      productId,
+      productId: owner,
       quantity,
       promisedAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
       createdById: sellerId,
-      status: "PENDIENTE",
+      status: options.pendingStatus ?? "PENDIENTE",
+      ...createdAt,
     },
   });
   const missing = await prisma.missingItem.create({
-    data: { productId, quantity, status: "FALTANTE", originId: pending.id, createdById: sellerId },
+    data: {
+      productId: owner,
+      quantity,
+      status: options.missingStatus ?? "FALTANTE",
+      originId: pending.id,
+      createdById: sellerId,
+      ...createdAt,
+    },
   });
   return { pending, missing };
 }
 
-function registerEntry(quantity: number, options: { legacy?: boolean } = {}) {
+function registerEntry(
+  quantity: number,
+  options: { legacy?: boolean; missingItemId?: string } = {},
+) {
   return registerInventoryEntry({
     productId,
     quantity,
@@ -106,6 +137,7 @@ function registerEntry(quantity: number, options: { legacy?: boolean } = {}) {
     // La clave de idempotencia es lo que activa el reparto FIFO cuantitativo;
     // sin ella el servicio toma el camino heredado (`closeMissingItemsByEntry`).
     ...(options.legacy ? {} : { idempotencyKey: randomUUID() }),
+    ...(options.missingItemId ? { missingItemId: options.missingItemId } : {}),
   });
 }
 
@@ -241,6 +273,162 @@ describe("informativo viejo + pendiente de cliente nuevo", () => {
     const informativoAfter = await prisma.missingItem.findUniqueOrThrow({ where: { id: informativo.id } });
     expect(informativoAfter.receivedQuantity).toBe(0);
     expect(await prisma.inventoryAllocation.count({ where: { missingItemId: informativo.id } })).toBe(0);
+  });
+});
+
+// --------------------------------------------------------------------------
+// LA ENTRADA LANZADA DESDE UNA FILA DE ABASTECIMIENTO VA A ESA FILA.
+//
+// Bodega toca "Cargar entrada" en la fila del cliente B. El formulario viaja con
+// el `missingItemId` de esa fila, pero el servidor lo ignoraba y repartía FIFO:
+// el faltante más viejo del producto —del cliente A— se quedaba con la caja,
+// A pasaba a "Listo para facturar" y B, que era el que había llegado, seguía
+// esperando. Ahora el faltante elegido se valida y recibe; si no puede recibir,
+// la entrada entera se rechaza sin dejar NADA escrito.
+// --------------------------------------------------------------------------
+
+/** Todo lo que una entrada puede escribir, para probar que un rechazo no escribió nada. */
+async function snapshot() {
+  const products = [productId, otherProductId];
+  return {
+    entries: await prisma.inventoryEntry.findMany({ where: { productId: { in: products } }, orderBy: { id: "asc" } }),
+    batches: await prisma.productBatch.findMany({
+      where: { productId: { in: products } },
+      orderBy: { id: "asc" },
+      select: { id: true, batchCode: true, quantity: true },
+    }),
+    allocations: await prisma.inventoryAllocation.findMany({ where: { missingItem: { productId: { in: products } } }, orderBy: { id: "asc" } }),
+    reservations: await prisma.pendingInventoryReservation.findMany({ where: { batch: { productId: { in: products } } }, orderBy: { id: "asc" } }),
+    pendings: await prisma.pending.findMany({
+      where: { productId: { in: products } },
+      orderBy: { id: "asc" },
+      select: { id: true, status: true, availabilityStatus: true, inventoryReadyQuantity: true, reservedInventoryQuantity: true },
+    }),
+    missing: await prisma.missingItem.findMany({
+      where: { productId: { in: products } },
+      orderBy: { id: "asc" },
+      select: { id: true, status: true, receivedQuantity: true },
+    }),
+    outbox: await prisma.notificationOutbox.findMany({ where: { recipientId: sellerId }, orderBy: { id: "asc" } }),
+  };
+}
+
+async function expectRejectedWithoutWrites(missingItemId: string, reason: MissingItemTargetError["reason"]) {
+  const before = await snapshot();
+
+  const error = await registerEntry(2, { missingItemId }).catch((caught: unknown) => caught);
+
+  expect(error).toBeInstanceOf(MissingItemTargetError);
+  expect((error as MissingItemTargetError).reason).toBe(reason);
+  expect(await snapshot()).toEqual(before);
+}
+
+describe("entrada desde una fila de Abastecimiento (faltante elegido)", () => {
+  const ayer = () => new Date(Date.now() - 24 * 60 * 60 * 1000);
+
+  it("la caja va al cliente elegido, no al faltante más viejo de otro cliente", async () => {
+    const viejo = await createSaleLinkedMissingItem(2, { createdAt: ayer() });
+    const elegido = await createSaleLinkedMissingItem(2, { missingStatus: "EN_BODEGA" });
+
+    const result = await registerEntry(2, { missingItemId: elegido.missing.id });
+
+    expect(result.allocatedMissingCount).toBe(1);
+    const allocations = await prisma.inventoryAllocation.findMany({ where: { missingItem: { productId } } });
+    expect(allocations).toEqual([
+      expect.objectContaining({ missingItemId: elegido.missing.id, pendingId: elegido.pending.id, quantity: 2 }),
+    ]);
+
+    const elegidoAfter = await prisma.pending.findUniqueOrThrow({ where: { id: elegido.pending.id } });
+    expect(elegidoAfter.inventoryReadyQuantity).toBe(2);
+    expect(elegidoAfter.reservedInventoryQuantity).toBe(2);
+    expect(elegidoAfter.availabilityStatus).toBe("DISPONIBLE_COMPLETO");
+    expect((await prisma.missingItem.findUniqueOrThrow({ where: { id: elegido.missing.id } })).status).toBe("RECIBIDO");
+    const batch = await onlyBatch();
+    expect(await prisma.pendingInventoryReservation.findMany({ where: { batchId: batch.id } })).toEqual([
+      expect.objectContaining({ pendingId: elegido.pending.id, quantity: 2 }),
+    ]);
+    expect(await prisma.notificationOutbox.count({ where: { aggregateId: elegido.pending.id } })).toBeGreaterThan(0);
+
+    // El cliente más viejo sigue esperando: nada se le reservó ni se le avisó.
+    const viejoAfter = await prisma.pending.findUniqueOrThrow({ where: { id: viejo.pending.id } });
+    expect(viejoAfter.inventoryReadyQuantity).toBe(0);
+    expect(viejoAfter.reservedInventoryQuantity).toBe(0);
+    expect(viejoAfter.availabilityStatus).not.toMatch(/^DISPONIBLE_/);
+    const viejoMissing = await prisma.missingItem.findUniqueOrThrow({ where: { id: viejo.missing.id } });
+    expect(viejoMissing.status).toBe("FALTANTE");
+    expect(viejoMissing.receivedQuantity).toBe(0);
+    expect(await prisma.notificationOutbox.count({ where: { aggregateId: viejo.pending.id } })).toBe(0);
+  });
+
+  it("el sobrante queda vendible: con faltante elegido no hay reparto FIFO", async () => {
+    const viejo = await createSaleLinkedMissingItem(2, { createdAt: ayer() });
+    const elegido = await createSaleLinkedMissingItem(2);
+
+    await registerEntry(5, { missingItemId: elegido.missing.id });
+
+    const batch = await onlyBatch();
+    expect(batch.quantity).toBe(5);
+    expect(await prisma.pendingInventoryReservation.findMany({ where: { batchId: batch.id } })).toEqual([
+      expect.objectContaining({ pendingId: elegido.pending.id, quantity: 2 }),
+    ]);
+    expect(await prisma.inventoryAllocation.count({ where: { missingItemId: viejo.missing.id } })).toBe(0);
+    expect((await prisma.pending.findUniqueOrThrow({ where: { id: viejo.pending.id } })).inventoryReadyQuantity).toBe(0);
+  });
+
+  it("control: SIN faltante elegido, el reparto FIFO sigue yendo al más viejo", async () => {
+    const viejo = await createSaleLinkedMissingItem(2, { createdAt: ayer() });
+    const nuevo = await createSaleLinkedMissingItem(2);
+
+    await registerEntry(2);
+
+    expect((await prisma.pending.findUniqueOrThrow({ where: { id: viejo.pending.id } })).inventoryReadyQuantity).toBe(2);
+    expect((await prisma.pending.findUniqueOrThrow({ where: { id: nuevo.pending.id } })).inventoryReadyQuantity).toBe(0);
+  });
+
+  it("RECHAZA un faltante que no existe y no escribe nada", async () => {
+    await createSaleLinkedMissingItem(2, { createdAt: ayer() });
+
+    await expectRejectedWithoutWrites("cm-no-existe", "not_found");
+  });
+
+  it("RECHAZA un faltante informativo y no escribe nada", async () => {
+    await createSaleLinkedMissingItem(2, { createdAt: ayer() });
+    const informativo = await createManualMissingItem(2);
+
+    await expectRejectedWithoutWrites(informativo.id, "informational");
+  });
+
+  it("RECHAZA un faltante de OTRO producto y no escribe nada", async () => {
+    await createSaleLinkedMissingItem(2, { createdAt: ayer() });
+    const ajeno = await createSaleLinkedMissingItem(2, { productId: otherProductId });
+
+    await expectRejectedWithoutWrites(ajeno.missing.id, "product_mismatch");
+  });
+
+  it.each(["RECIBIDO", "CANCELADO"] as const)(
+    "RECHAZA un faltante %s y no escribe nada",
+    async (missingStatus) => {
+      await createSaleLinkedMissingItem(2, { createdAt: ayer() });
+      const cerrado = await createSaleLinkedMissingItem(2, { missingStatus });
+
+      await expectRejectedWithoutWrites(cerrado.missing.id, "closed");
+    },
+  );
+
+  it("RECHAZA un faltante abierto cuyo pendiente ya terminó (vencido) y no escribe nada", async () => {
+    await createSaleLinkedMissingItem(2, { createdAt: ayer() });
+    const vencido = await createSaleLinkedMissingItem(2, { pendingStatus: "CANCELADO" });
+
+    await expectRejectedWithoutWrites(vencido.missing.id, "stale");
+  });
+
+  it("un faltante elegido y luego cancelado por una corrección ya no recibe", async () => {
+    const elegido = await createSaleLinkedMissingItem(2);
+    // La pantalla se cargó con la fila abierta; antes de confirmar, una
+    // corrección del pendiente la canceló.
+    await prisma.missingItem.update({ where: { id: elegido.missing.id }, data: { status: "CANCELADO" } });
+
+    await expectRejectedWithoutWrites(elegido.missing.id, "closed");
   });
 });
 
