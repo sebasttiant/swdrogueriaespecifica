@@ -15,7 +15,7 @@ import { registerPending } from "@/server/services/pending.service";
 // --------------------------------------------------------------------------
 // EL CICLO COMPLETO DE UN PEDIDO DE CLIENTE, contra PostgreSQL real.
 //
-//   vendedor registra el pendiente        → reserva lo que haya, déficit al resto
+//   vendedor registra el pendiente        → nace ESPERANDO, riel por todo lo pedido
 //   bodega ve el déficit                  → SIN que nadie apriete "Pedido"
 //   bodega marca "Ya llegó"               → alerta 1, todavía NO se factura
 //   bodega registra la entrada            → asigna, reserva, alerta 2
@@ -115,8 +115,12 @@ function avisos(eventType: string) {
   });
 }
 
-describe("creación con stock completo", () => {
-  it("reserva todo, no descuenta el lote y no deja déficit", async () => {
+// CONFIRMACIÓN EXPLÍCITA DE BODEGA (S1-S2). El stock que ya estaba en el
+// estante NO habilita a un pendiente nuevo: la cantidad local no es lo bastante
+// fresca para autorizar facturar. El pendiente nace ESPERANDO, pide TODO a
+// bodega, y solo la entrada que bodega registra después lo asigna y reserva.
+describe("creación con stock previo completo", () => {
+  it("nace esperando, no reserva ni descuenta el lote y bodega lo ve; la entrada lo cubre", async () => {
     await entrada(20);
     const lotesAntes = await prisma.productBatch.aggregate({
       where: { productId },
@@ -126,41 +130,65 @@ describe("creación con stock completo", () => {
     const { pending } = await nuevoPendiente(12);
     const fila = await prisma.pending.findUniqueOrThrow({ where: { id: pending.id } });
 
-    expect(fila.inventoryReadyQuantity).toBe(12);
-    expect(fila.availabilityStatus).toBe("DISPONIBLE_COMPLETO");
-    // El lote NO se toca: el descuento físico es de la entrega. La reserva
-    // impide la doble venta sin hacer mentir al inventario.
+    expect(fila.inventoryReadyQuantity).toBe(0);
+    expect(fila.reservedInventoryQuantity).toBe(0);
+    expect(fila.availabilityStatus).toBe("ESPERANDO");
+    const reservaAlNacer = await prisma.pendingInventoryReservation.aggregate({
+      where: { pendingId: pending.id },
+      _sum: { quantity: true },
+    });
+    expect(reservaAlNacer._sum.quantity ?? 0).toBe(0);
+    // Bodega tiene trabajo: confirmar la mercadería.
+    expect(await countPendingReception()).toBe(1);
+
+    await entrada(12);
+
+    const lista = await prisma.pending.findUniqueOrThrow({ where: { id: pending.id } });
+    expect(lista.inventoryReadyQuantity).toBe(12);
+    expect(lista.availabilityStatus).toBe("DISPONIBLE_COMPLETO");
+    // El lote NO se descuenta al reservar: el descuento físico es de la
+    // entrega. Solo se suma lo que entró. La reserva impide la doble venta sin
+    // hacer mentir al inventario.
     const lotesDespues = await prisma.productBatch.aggregate({
       where: { productId },
       _sum: { quantity: true },
     });
-    expect(lotesDespues._sum.quantity).toBe(lotesAntes._sum.quantity);
+    expect(lotesDespues._sum.quantity).toBe((lotesAntes._sum.quantity ?? 0) + 12);
     const reservation = await prisma.pendingInventoryReservation.aggregate({
       where: { pendingId: pending.id },
       _sum: { quantity: true },
     });
     expect(reservation._sum.quantity).toBe(12);
-    // Y no queda nada para que bodega busque.
+    // Y ya no queda nada para que bodega busque.
     expect(await countPendingReception()).toBe(0);
   });
 });
 
-describe("creación con stock parcial", () => {
-  it("reserva lo que hay y le muestra a bodega SOLO lo que falta", async () => {
+describe("creación con stock previo parcial", () => {
+  it("nace pidiendo todo; tras la entrada parcial bodega ve SOLO lo que falta", async () => {
     await entrada(5);
     const { pending } = await nuevoPendiente(12);
 
     const fila = await prisma.pending.findUniqueOrThrow({ where: { id: pending.id } });
-    expect(fila.inventoryReadyQuantity).toBe(5);
-    expect(fila.availabilityStatus).toBe("DISPONIBLE_PARCIAL");
+    expect(fila.inventoryReadyQuantity).toBe(0);
+    expect(fila.availabilityStatus).toBe("ESPERANDO");
+    const alNacer = (await listPendingReception()).find((c) => c.pendingId === pending.id);
+    expect(alNacer?.outstandingQuantity).toBe(12);
+    expect(alNacer?.reservedQuantity).toBe(0);
+    expect(alNacer?.requestedQuantity).toBe(12);
+
+    await entrada(5);
+
+    const parcial = await prisma.pending.findUniqueOrThrow({ where: { id: pending.id } });
+    expect(parcial.inventoryReadyQuantity).toBe(5);
+    expect(parcial.availabilityStatus).toBe("DISPONIBLE_PARCIAL");
     const reservation = await prisma.pendingInventoryReservation.aggregate({
       where: { pendingId: pending.id },
       _sum: { quantity: true },
     });
     expect(reservation._sum.quantity).toBe(5);
 
-    const cola = await listPendingReception();
-    const item = cola.find((c) => c.pendingId === pending.id);
+    const item = (await listPendingReception()).find((c) => c.pendingId === pending.id);
     // Lo que falta CONSEGUIR, no lo que se pidió: mandar a buscar 12 cuando ya
     // hay 5 reservadas la manda a buscar de más.
     expect(item?.outstandingQuantity).toBe(7);
@@ -168,16 +196,32 @@ describe("creación con stock parcial", () => {
     expect(item?.requestedQuantity).toBe(12);
   });
 
+  // La concurrencia vive ahora en la frontera explícita: dos entradas
+  // simultáneas reparten sus unidades UNA sola vez entre dos pendientes, y el
+  // stock previo no se cuenta para ninguno.
   it("dos pendientes no reservan las mismas unidades", async () => {
     await entrada(5);
 
     await Promise.all([nuevoPendiente(4, "A"), nuevoPendiente(4, "B")]);
+
+    const alNacer = await prisma.pending.aggregate({
+      where: { productId },
+      _sum: { inventoryReadyQuantity: true },
+    });
+    expect(alNacer._sum.inventoryReadyQuantity).toBe(0);
+
+    await Promise.all([entrada(3), entrada(2)]);
 
     const total = await prisma.pending.aggregate({
       where: { productId },
       _sum: { inventoryReadyQuantity: true },
     });
     expect(total._sum.inventoryReadyQuantity).toBe(5);
+    const reservado = await prisma.pendingInventoryReservation.aggregate({
+      where: { pending: { productId } },
+      _sum: { quantity: true },
+    });
+    expect(reservado._sum.quantity).toBe(5);
   });
 });
 

@@ -2,8 +2,11 @@
 // Servicio de pendientes (server-only). Boundary de negocio del caso de uso
 // "registrar un pendiente".
 //
-// Regla de Fase 2: un pendiente que no tiene stock vendible suficiente genera,
-// en el mismo acto, un faltante por el DÉFICIT (no por la cantidad total).
+// Regla vigente (confirmación explícita de bodega): todo pendiente nuevo nace
+// ESPERANDO y genera, en el mismo acto, un faltante por TODA la cantidad
+// pedida. El stock histórico de `product_batches` no lo habilita: solo una
+// entrada/confirmación real de bodega asigna inventario. (Antes, Fase 2
+// reclamaba stock local al nacer y creaba el faltante solo por el déficit.)
 // Esta lógica vive acá, nunca en la UI ni en la Server Action. La acción solo
 // orquesta validación, permisos y auditoría sobre el resultado.
 //
@@ -669,40 +672,21 @@ function createPendingRegistration(
         context: { userId: data.createdById ?? null },
       });
     }
-    const inventoryReadyQuantity = await reserveClaimableStockForPending(tx, {
-      pendingId: pending.id,
-      productId,
-      requestedQuantity: data.quantity,
-      now: new Date(),
-    });
-    const availabilityStatus =
-      inventoryReadyQuantity === 0
-        ? "ESPERANDO"
-        : inventoryReadyQuantity === data.quantity
-          ? "DISPONIBLE_COMPLETO"
-          : "DISPONIBLE_PARCIAL";
-    await tx.pending.update({
-      where: { id: pending.id },
-      data: {
-        inventoryReadyQuantity,
-        reservedInventoryQuantity: inventoryReadyQuantity,
-        availabilityStatus,
-      },
-    });
-    // Born available: this IS the availability transition, so it gets the same
-    // canonical notice an inventory entry emits later. Without it, a pending
-    // covered by shelf stock at capture never told anyone it could be invoiced.
-    // Same transaction: if the registration rolls back, so does the notice.
-    if (availabilityStatus !== "ESPERANDO") {
-      await enqueuePendingAvailabilityNotification(
-        { pendingId: pending.id, availabilityStatus },
-        tx,
-      );
-    }
-
-    // Lectura dentro de la misma transacción para que el déficit sea coherente.
+    // Confirmación explícita de bodega: todo pendiente nuevo nace ESPERANDO.
+    //
+    // La cantidad de un lote local NO autoriza facturar: el ledger de la app
+    // puede divergir del movimiento físico/Orión, y un lote histórico sin
+    // entrada que lo respalde dejaba al pendiente "listo" a los segundos de
+    // nacer. Por eso el alta no reclama `product_batches`, no reserva, no
+    // cambia la disponibilidad y no encola `pending.availability.*`. Solo una
+    // entrada/confirmación real de bodega (asignación por el riel) lo habilita.
+    //
+    // El riel pide TODO lo pedido: es el único vínculo entre este pendiente y
+    // la entrada que lo va a cubrir. `inventoryReadyQuantity`,
+    // `reservedInventoryQuantity` y `availabilityStatus` quedan en los valores
+    // por defecto del alta (0, 0, ESPERANDO).
+    const inventoryReadyQuantity = 0;
     const missingQuantity = computeMissingQuantity(data.quantity, inventoryReadyQuantity);
-
     let missingItem: MissingItem | null = null;
     if (missingQuantity > 0) {
       missingItem = await createMissingItem(
@@ -1703,49 +1687,74 @@ async function hasSupplyInProgress(
 }
 
 /**
- * Rebuilds a pending's claim against the current shelf, as registration would:
- * releases its live reservations, reserves what is still owed (quantity minus
- * delivered) from free stock, and keeps exactly one open missing item for the
- * rest. Delivered units already left the shelf, so they count as ready but are
- * never reserved or bought again. Caller must hold product → batches → pending
- * locks.
+ * Shrinks a pending's live reservations to at most `keep` units, releasing the
+ * newest first. Delivery consumes reservations oldest first, so the units that
+ * stay are the ones the next delivery would take anyway. Only the ledger moves:
+ * a reservation never decremented its batch, so releasing never touches one.
+ * Returns the units still reserved. Caller must hold the pending's reservation
+ * batches and the pending.
  */
-async function reclaimPendingStock(
+async function trimPendingReservations(
+  tx: Prisma.TransactionClient,
+  pendingId: string,
+  keep: number,
+): Promise<number> {
+  const reservations =
+    (await tx.pendingInventoryReservation.findMany({
+      where: { pendingId },
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+    })) ?? [];
+  let live = reservations.reduce((total, reservation) => total + reservation.quantity, 0);
+  for (const reservation of reservations) {
+    if (live <= keep) break;
+    const release = Math.min(reservation.quantity, live - keep);
+    if (release === reservation.quantity) {
+      await tx.pendingInventoryReservation.delete({ where: { id: reservation.id } });
+    } else {
+      await tx.pendingInventoryReservation.update({
+        where: { id: reservation.id },
+        data: { quantity: { decrement: release } },
+      });
+    }
+    live -= release;
+  }
+  return live;
+}
+
+/**
+ * Settles a pending after a quantity or product correction, WITHOUT acquiring
+ * stock (explicit warehouse confirmation, S2): a correction is not a warehouse
+ * event, so historical batch quantity never makes it available. What stays
+ * ready is what was delivered plus the explicit reservations the correction
+ * kept; everything else still owed is kept on exactly one open missing item,
+ * the rail the next inventory entry allocates to. Delivered units already left
+ * the shelf, so they count as ready but are never reserved or bought again.
+ *
+ * Only a decrease can make a pending newly available — from units an explicit
+ * entry already reserved for it — and only then is the canonical notice
+ * enqueued (same transaction, deduplicated by the state reached). An increase
+ * or a product change never enqueues one.
+ */
+async function settleCorrectedPending(
   tx: Prisma.TransactionClient,
   input: {
     pendingId: string;
     productId: string;
     quantity: number;
     deliveredQuantity: number;
+    keptReserved: number;
     ownerId: string | null;
-    now: Date;
+    mayNotifyAvailability: boolean;
   },
 ): Promise<void> {
-  await releasePendingReservations(tx, input.pendingId);
-  const owed = Math.max(input.quantity - input.deliveredQuantity, 0);
-  const reserved = await reserveClaimableStockForPending(tx, {
-    pendingId: input.pendingId,
-    productId: input.productId,
-    requestedQuantity: owed,
-    now: input.now,
-  });
-  const ready = input.deliveredQuantity + reserved;
+  const ready = input.deliveredQuantity + input.keptReserved;
   const availabilityStatus =
     ready === 0 ? "ESPERANDO" : ready >= input.quantity ? "DISPONIBLE_COMPLETO" : "DISPONIBLE_PARCIAL";
   await tx.pending.update({
     where: { id: input.pendingId },
-    data: {
-      inventoryReadyQuantity: ready,
-      reservedInventoryQuantity: reserved,
-      availabilityStatus,
-    },
+    data: { availabilityStatus },
   });
-  // A rebuilt claim that leaves the pending available IS an availability
-  // transition, exactly like registration and inventory entry: same canonical
-  // notice, same transaction. The transition key is the state reached, so a
-  // repeated correction that lands on the same state reuses the stored event
-  // instead of creating a second one.
-  if (availabilityStatus !== "ESPERANDO") {
+  if (input.mayNotifyAvailability && availabilityStatus !== "ESPERANDO") {
     await enqueuePendingAvailabilityNotification(
       { pendingId: input.pendingId, availabilityStatus },
       tx,
@@ -1802,13 +1811,14 @@ export async function updatePending(
     const storedProductId = await readPendingProductId(tx, input.id);
     if (storedProductId !== null) {
       // Global lock order: products → batches → pendings. A correction may
-      // release and re-reserve stock, so it takes the product and the batches
-      // it can touch BEFORE the pending, like delivery and reception do.
-      // Taking the pending first and the batches later formed a cycle with a
-      // delivery of the same pending (batches → pending).
+      // release reservations, so it takes the product and the batches it can
+      // touch BEFORE the pending, like delivery and reception do. Taking the
+      // pending first and the batches later formed a cycle with a delivery of
+      // the same pending (batches → pending). It no longer locks every batch
+      // of the product: a correction never acquires shelf stock (S2), so the
+      // only batches it touches are the ones its own reservations point to.
       await lockProductForPendingReference(tx, input.productId);
       await lockReservationBatchesForPending(tx, input.id);
-      await lockProductBatches(tx, input.productId);
     }
 
     const current = await lockPendingForEdit(tx, input.id);
@@ -1889,18 +1899,30 @@ export async function updatePending(
       : operationalFieldsUnchanged(current, input);
     if (unchanged) return { rejection: null, before: current, outcome: "UNCHANGED", restricted };
 
-    // A product or quantity change rebuilds the claim. The old claim is
-    // released BEFORE the new quantity is written: the database rejects ready
-    // above quantity, so lowering the quantity with the old claim still in
-    // place failed. Released, ready is the delivered quantity, which the
-    // BELOW_COMMITTED rule above already keeps within the new quantity.
-    const claimChanges =
-      current.productId !== input.productId || current.quantity !== input.quantity;
+    // A product or quantity change resizes the claim, never grows it (S2).
+    // A product change releases every reservation: they point to batches of
+    // the old product. A quantity change keeps the explicit reservations up
+    // to what is still owed and releases the rest. This happens BEFORE the
+    // new quantity is written: the database rejects ready above quantity, so
+    // lowering the quantity with the old claim still in place failed. Kept
+    // units never exceed what is owed, and the BELOW_COMMITTED rule above
+    // keeps the delivered part within the new quantity.
+    const productChanged = current.productId !== input.productId;
+    const claimChanges = productChanged || current.quantity !== input.quantity;
+    let keptReserved = 0;
     if (claimChanges) {
-      await releasePendingReservations(tx, current.id);
+      const owed = Math.max(input.quantity - current.deliveredQuantity, 0);
+      if (productChanged) {
+        await releasePendingReservations(tx, current.id);
+      } else {
+        keptReserved = await trimPendingReservations(tx, current.id, owed);
+      }
       await tx.pending.update({
         where: { id: current.id },
-        data: { inventoryReadyQuantity: current.deliveredQuantity, reservedInventoryQuantity: 0 },
+        data: {
+          inventoryReadyQuantity: current.deliveredQuantity + keptReserved,
+          reservedInventoryQuantity: keptReserved,
+        },
       });
     }
 
@@ -1938,11 +1960,10 @@ export async function updatePending(
 
     // Changing the product invalidates the missing item this pending raised:
     // it was created to source ANOTHER product, so it is cancelled. Then the
-    // claim is rebuilt, for a product change and for a quantity change alike
+    // pending is settled, for a product change and for a quantity change alike
     // (#332): without it a product change left the pending in ESPERANDO with
     // no missing item, invisible to reception, and a quantity change kept
-    // reservations that no longer matched what the customer asked for.
-    const productChanged = current.productId !== input.productId;
+    // a rail that no longer matched what the customer asked for.
     if (productChanged) {
       await tx.missingItem.updateMany({
         where: { originId: current.id, status: { in: ["FALTANTE", "PEDIDO", "EN_BODEGA"] } },
@@ -1950,13 +1971,14 @@ export async function updatePending(
       });
     }
     if (claimChanges) {
-      await reclaimPendingStock(tx, {
+      await settleCorrectedPending(tx, {
         pendingId: current.id,
         productId: input.productId,
         quantity: input.quantity,
         deliveredQuantity: current.deliveredQuantity,
+        keptReserved,
         ownerId: current.createdById,
-        now,
+        mayNotifyAvailability: !productChanged && input.quantity < current.quantity,
       });
     }
 

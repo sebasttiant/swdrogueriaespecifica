@@ -19,7 +19,7 @@ import {
 //   déficit = cantidad pedida − inventario reservado
 //
 // Va contra la base real y no con dobles porque todo lo que lo alimenta es
-// SQL: la reserva se calcula con `FOR UPDATE` sobre los lotes, el agregado por
+// SQL: la asignación de una entrada toma `FOR UPDATE` sobre los rieles, el agregado por
 // producto lo hace PostgreSQL, y el déficit es una comparación columna contra
 // columna. Un doble diría que sí a cualquier cosa.
 //
@@ -116,20 +116,31 @@ describe("quiebre de stock · el déficit", () => {
     expect(await countStockoutProducts()).toBe(1);
   });
 
-  // DÉFICIT PARCIAL: hay algo en el estante, pero no alcanza. El aviso tiene
-  // que hablar de lo que FALTA, no de lo que se pidió: pedirle a bodega que
-  // busque 12 cuando ya hay 5 reservadas la manda a buscar de más.
-  it("con stock insuficiente, avisa solo por lo que falta", async () => {
+  // CONFIRMACIÓN EXPLÍCITA DE BODEGA (S1-S2). El stock que ya estaba en el
+  // estante no cubre a un pendiente nuevo: nace pidiendo TODO. Una vez que
+  // bodega confirma una parte con una entrada, el aviso habla de lo que
+  // FALTA, no de lo que se pidió: pedirle a bodega que busque 12 cuando ya hay
+  // 5 reservadas la manda a buscar de más.
+  it("con stock previo insuficiente avisa por todo; tras la entrada, solo por lo que falta", async () => {
     await entrada(5);
     await nuevoPendiente(12, "Cliente B");
+
+    expect((await aviso())?.missingQuantity).toBe(12);
+
+    await entrada(5);
 
     const fila = await aviso();
     expect(fila?.missingQuantity).toBe(7);
   });
 
-  it("con stock de sobra no hay quiebre", async () => {
+  it("stock previo de sobra no borra el quiebre: solo la entrada que lo confirma", async () => {
     await entrada(20);
     await nuevoPendiente(12, "Cliente C");
+
+    expect((await aviso())?.missingQuantity).toBe(12);
+    expect(await countStockoutProducts()).toBe(1);
+
+    await entrada(12);
 
     expect(await aviso()).toBeUndefined();
     expect(await countStockoutProducts()).toBe(0);
@@ -247,13 +258,14 @@ describe("quiebre de stock · qué NO hace", () => {
 });
 
 describe("quiebre de stock · concurrencia", () => {
-  // RESERVA CONCURRENTE. Dos vendedores cargan a la vez contra el mismo lote:
-  // `claimableStockForPending` toma `FOR UPDATE` sobre los lotes, así que las
-  // unidades se reparten UNA sola vez.
+  // RESERVA CONCURRENTE, en la frontera explícita. Dos vendedores cargan a la
+  // vez con stock previo en el estante: ninguno lo toma (S1). Después bodega
+  // registra dos entradas simultáneas: la asignación toma `FOR UPDATE` sobre
+  // los rieles, así que las unidades confirmadas se reparten UNA sola vez.
   //
-  // Sin ese lock los dos verían las mismas 5 disponibles, las prometerían a dos
-  // clientes distintos y el aviso diría que no falta nada — mientras el segundo
-  // cliente se queda sin producto y nadie se entera.
+  // Sin ese lock las dos entradas verían los mismos rieles abiertos, los
+  // cubrirían dos veces y el aviso diría que falta menos de lo real — mientras
+  // el segundo cliente se queda sin producto y nadie se entera.
   it("dos pendientes simultáneos no se reparten dos veces el mismo stock", async () => {
     await entrada(5);
 
@@ -262,15 +274,23 @@ describe("quiebre de stock · concurrencia", () => {
       nuevoPendiente(4, "Cliente N"),
     ]);
 
+    const alNacer = await prisma.pending.aggregate({
+      where: { productId },
+      _sum: { inventoryReadyQuantity: true },
+    });
+    expect(alNacer._sum.inventoryReadyQuantity).toBe(0);
+    expect((await aviso())?.missingQuantity).toBe(8);
+
+    await Promise.all([entrada(3), entrada(2)]);
+
     const reservado = await prisma.pending.aggregate({
       where: { productId },
       _sum: { inventoryReadyQuantity: true },
     });
-    // Entre los dos toman exactamente las 5 que había, ni una más.
+    // Entre los dos toman exactamente las 5 confirmadas, ni una más.
     expect(reservado._sum.inventoryReadyQuantity).toBe(5);
 
-    // Y el déficit real es 3: pidieron 8, había 5. Si el lock fallara, cada uno
-    // habría reservado 4 y el aviso diría que falta 0.
+    // Y el déficit real es 3: pidieron 8, bodega confirmó 5.
     expect((await aviso())?.missingQuantity).toBe(3);
   });
 

@@ -532,14 +532,15 @@ describe("ventana entre pendientes y faltantes de la recepción", () => {
       expect(allocations.reduce((total, a) => total + a.quantity, 0)).toBe(5);
 
       // El tardío nació DESPUÉS de la entrada: no participa de la asignación
-      // FIFO de esa recepción, pero sí reserva las 5 unidades físicas que
-      // quedaron libres y crea un faltante únicamente por las 3 restantes.
+      // FIFO de esa recepción. Y por la confirmación explícita de bodega
+      // (S1) tampoco toma las 5 unidades físicas que quedaron libres: nace
+      // ESPERANDO, sin reservas, con un faltante por TODO lo pedido.
       const entry = await prisma.inventoryEntry.findUniqueOrThrow({ where: { id: r.value.entry.id } });
       const lateMissing = await prisma.missingItem.findUniqueOrThrow({
         where: { id: l.value.missingItemId },
       });
       expect(lateMissing.createdAt.getTime()).toBeGreaterThanOrEqual(entry.createdAt.getTime());
-      expect(lateMissing.quantity).toBe(3);
+      expect(lateMissing.quantity).toBe(8);
       expect(lateMissing.receivedQuantity).toBe(0);
       expect(
         await prisma.inventoryAllocation.count({ where: { missingItemId: l.value.missingItemId } }),
@@ -547,9 +548,23 @@ describe("ventana entre pendientes y faltantes de la recepción", () => {
       const latePending = await prisma.pending.findUniqueOrThrow({
         where: { id: l.value.pendingId },
       });
-      expect(latePending.inventoryReadyQuantity).toBe(5);
+      expect(latePending.inventoryReadyQuantity).toBe(0);
+      expect(latePending.availabilityStatus).toBe("ESPERANDO");
+      expect(
+        await prisma.pendingInventoryReservation.count({ where: { pendingId: l.value.pendingId } }),
+      ).toBe(0);
 
-      // Conservación del producto: 10 recibidas, 10 físicas, 10 reservadas.
+      // Conservación del producto: 10 recibidas, 10 físicas, 5 reservadas (P).
+      await assertInvariants(l.value.pendingId);
+      await assertInvariants(pendingId);
+
+      // Solo una entrada explícita posterior habilita al tardío.
+      await receiveA(8);
+      const lateCovered = await prisma.pending.findUniqueOrThrow({
+        where: { id: l.value.pendingId },
+      });
+      expect(lateCovered.inventoryReadyQuantity).toBe(8);
+      expect(lateCovered.availabilityStatus).toBe("DISPONIBLE_COMPLETO");
       await assertInvariants(l.value.pendingId);
       await assertInvariants(pendingId);
       await cleanup();
