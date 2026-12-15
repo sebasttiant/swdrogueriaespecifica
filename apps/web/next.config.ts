@@ -23,6 +23,12 @@ const nextConfig: NextConfig = {
   // En monorepo, fijamos la raíz de tracing para que el standalone copie bien.
   outputFileTracingRoot: path.join(dirname, "../../"),
   reactStrictMode: true,
+  // exceljs se carga desde node_modules en runtime, sin empaquetarlo. Desde el
+  // override de seguridad unzipper 0.12.5 (GHSA-2756-j7rr-9464, ver
+  // pnpm-workspace.yaml), unzipper hace un `require('@aws-sdk/client-s3')`
+  // perezoso que la app nunca ejecuta, pero que Turbopack intenta resolver y
+  // rompe el build. Externo, el tracing del standalone lo copia igual.
+  serverExternalPackages: ["exceljs"],
 };
 
 export default nextConfig;

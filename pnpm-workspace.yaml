@@ -41,6 +41,13 @@ packages:
 #     y otras herramientas (29 rutas). Parche desde 7.1.0; se fija 7.1.2
 #     (publicada 2026-11-29). Ninguna versión corregida cumple todavía
 #     minimumReleaseAge: ver la excepción exacta en minimumReleaseAgeExclude.
+#   unzipper <0.12.5        -> GHSA-2756-j7rr-9464 (HIGH, Zip Slip: escritura
+#     arbitraria por bypass de prefijo hermano). Entra vía exceljs 4.4.0, que
+#     pide ^0.10.11; el parche solo existe en 0.12.5 (publicada 2026-06-21,
+#     madura). La app solo EXPORTA .xlsx (reports/missing-export); unzipper lo
+#     usa exceljs para leer en streaming. 0.12.x trae un require perezoso de
+#     `@aws-sdk/client-s3` que rompe Turbopack: por eso exceljs va en
+#     `serverExternalPackages` (apps/web/next.config.ts), sin sumar el SDK.
 overrides:
   "uuid@<11.1.1": "^11.1.1"
   "brace-expansion@<1.1.21": "1.1.21"
@@ -58,6 +65,7 @@ overrides:
   "undici@>=8.0.0 <8.12.2": "8.12.2"
   "effect@<=3.22.0": "3.22.4"
   "cross-spawn@>=7.0.0 <7.1.0": "7.1.2"
+  "unzipper@<0.12.5": "0.12.5"
 
 # Advisories SIN parche disponible. Se excluyen de `pnpm audit` de a uno, nunca
 # bajando `--audit-level`: bajar el umbral apaga el escáner entero y oculta los
