@@ -8,6 +8,10 @@ import {
   markReportsArrivedAtWarehouse,
   MissingReportResolveConflictError,
 } from "@/server/services/missing-report.service";
+import {
+  countPendingReception,
+  listPendingReception,
+} from "@/server/services/pending-reception.service";
 
 // --------------------------------------------------------------------------
 // La llegada física: PEDIDO → EN_BODEGA.
@@ -142,6 +146,106 @@ describe("markMissingItemArrived · la transición", () => {
       ).toBe(estado);
     },
   );
+});
+
+// --------------------------------------------------------------------------
+// S4 · Abastecimiento después de «Ya llegó».
+//
+// La fila marcada EN_BODEGA es TRABAJO de bodega hasta que se carga la
+// entrada: tiene que seguir en la cola (y en su contador) con `hasArrived`.
+// Lo que la saca es el fin del pedido —entregado, cancelado, cierre parcial—,
+// no la llegada. Y el agotado conserva su significado de siempre: sigue en la
+// cola de trabajo y solo sale del modo alerta (`overdueOnly`).
+// --------------------------------------------------------------------------
+describe("Abastecimiento · visibilidad tras «Ya llegó» (S4)", () => {
+  const VENCIDO = new Date("2026-09-01T15:00:00Z");
+  const AHORA = new Date("2026-09-02T15:00:00Z");
+
+  async function fila(missingItemId: string, params?: { overdueOnly?: boolean }) {
+    const cola = await listPendingReception({ ...params, now: AHORA });
+    return cola.find((c) => c.id === missingItemId);
+  }
+
+  async function originDe(missingItemId: string): Promise<string> {
+    const { originId } = await prisma.missingItem.findUniqueOrThrow({
+      where: { id: missingItemId },
+    });
+    return originId!;
+  }
+
+  it("EN_BODEGA tras «Ya llegó» sigue listado, marcado como llegado y contado", async () => {
+    const id = await nuevoFaltante("PEDIDO", { conPendiente: true });
+    expect(await marcar(id)).toBe(1);
+
+    const enCola = await fila(id);
+    expect(enCola, "la fila EN_BODEGA desapareció de Abastecimiento").toBeDefined();
+    expect(enCola!.hasArrived).toBe(true);
+    expect(enCola!.arrivedByName).toBe("Bodega");
+    expect(enCola!.outstandingQuantity).toBe(5);
+    expect(await countPendingReception()).toBe(1);
+  });
+
+  it.each(["FALTANTE", "PEDIDO"] as const)(
+    "%s sigue listado y todavía sin llegar",
+    async (estado) => {
+      const id = await nuevoFaltante(estado, { conPendiente: true });
+
+      const enCola = await fila(id);
+      expect(enCola).toBeDefined();
+      expect(enCola!.hasArrived).toBe(false);
+      expect(await countPendingReception()).toBe(1);
+    },
+  );
+
+  it.each(["RECIBIDO", "CANCELADO"] as const)(
+    "un riel %s no se lista",
+    async (estado) => {
+      const id = await nuevoFaltante(estado, { conPendiente: true });
+
+      expect(await fila(id)).toBeUndefined();
+      expect(await countPendingReception()).toBe(0);
+    },
+  );
+
+  it.each(["ENTREGADO", "CANCELADO", "CLOSED_PARTIAL"] as const)(
+    "un EN_BODEGA cuyo pendiente quedó %s sale de la cola",
+    async (terminal) => {
+      const id = await nuevoFaltante("PEDIDO", { conPendiente: true });
+      await marcar(id);
+      await prisma.pending.update({
+        where: { id: await originDe(id) },
+        data: { status: terminal },
+      });
+
+      expect(await fila(id)).toBeUndefined();
+      expect(await countPendingReception()).toBe(0);
+    },
+  );
+
+  // AGOTADO vive en dos columnas (`purchaseStatus` hoy, `status` legado). En
+  // la cola de trabajo NO cierra la puerta: si la caja aparece, bodega la
+  // tiene que poder cargar. Solo sale del modo alerta.
+  it.each([
+    ["purchaseStatus", { purchaseStatus: "AGOTADO" as const }],
+    ["status legado", { status: "AGOTADO" as const }],
+  ])("agotado por %s: EN_BODEGA sigue en la cola y sale solo del modo alerta", async (_, data) => {
+    const id = await nuevoFaltante("PEDIDO", { conPendiente: true });
+    await marcar(id);
+    await prisma.pending.update({ where: { id: await originDe(id) }, data });
+
+    expect((await fila(id))?.hasArrived).toBe(true);
+    expect(await countPendingReception()).toBe(1);
+    expect(await fila(id, { overdueOnly: true })).toBeUndefined();
+  });
+
+  it("control del modo alerta: un EN_BODEGA vencido NO agotado sí aparece", async () => {
+    const id = await nuevoFaltante("PEDIDO", { conPendiente: true });
+    await marcar(id);
+    expect((await prisma.pending.findUniqueOrThrow({ where: { id: await originDe(id) } })).promisedAt)
+      .toEqual(VENCIDO);
+
+    expect((await fila(id, { overdueOnly: true }))?.hasArrived).toBe(true);
+  });
 });
 
 describe("markMissingItemArrived · lo que NO hace", () => {
