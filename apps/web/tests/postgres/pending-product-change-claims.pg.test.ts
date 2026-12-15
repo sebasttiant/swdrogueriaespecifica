@@ -3,12 +3,17 @@ import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 
 import { prisma } from "@/lib/db/prisma";
+import { registerInventoryEntry } from "@/server/services/inventory-entry.service";
 import { registerPending, updatePending } from "@/server/services/pending.service";
 
 // --------------------------------------------------------------------------
 // Correcting a pending's product must leave it exactly as if it had been
-// registered for the new product: stock already on the shelf is reserved per
-// batch and the deficit becomes a missing item linked to the pending.
+// registered for the new product: it waits for the warehouse, and everything
+// still owed becomes a missing item linked to the pending.
+//
+// Explicit warehouse confirmation (S2): stock already on the new product's
+// shelf is NOT reserved. Historical batch quantity does not authorize
+// invoicing; only an explicit inventory entry allocates to the new rail.
 //
 // Before #332 the correction released everything and left the pending in
 // ESPERANDO with no reservation and no missing item. Reception only allocates
@@ -43,7 +48,9 @@ afterEach(async () => {
     where: { aggregateType: "Pending", aggregateId: { in: pendingIds } },
   });
   await prisma.pendingInventoryReservation.deleteMany({ where: { batch: { productId: { in: products } } } });
+  await prisma.inventoryAllocation.deleteMany({ where: { missingItem: { productId: { in: products } } } });
   await prisma.missingItem.deleteMany({ where: { productId: { in: products } } });
+  await prisma.inventoryEntry.deleteMany({ where: { productId: { in: products } } });
   await prisma.productBatch.deleteMany({ where: { productId: { in: products } } });
   await prisma.pending.deleteMany({ where: { productId: { in: products } } });
 });
@@ -90,8 +97,26 @@ async function reservedFor(pendingId: string, productId: string) {
   return sum._sum.quantity ?? 0;
 }
 
+function availabilityEvents(pendingId: string) {
+  return prisma.notificationOutbox.findMany({
+    where: { aggregateId: pendingId, eventType: { startsWith: "pending.availability." } },
+    select: { transitionKey: true },
+  });
+}
+
+function entryOnB(quantity: number) {
+  return registerInventoryEntry({
+    productId: productB,
+    quantity,
+    batchCode: `EB-${randomUUID().slice(0, 6)}`,
+    expiresAt: new Date(Date.now() + 365 * 86_400_000),
+    createdById: ownerId,
+    idempotencyKey: randomUUID(),
+  });
+}
+
 describe("corregir el producto de un pendiente", () => {
-  it("reserva el stock del producto nuevo y crea el faltante por la diferencia", async () => {
+  it("no toma el stock del estante del producto nuevo: faltante por todo y esperando", async () => {
     await prisma.productBatch.create({
       data: { productId: productB, batchCode: "B-1", quantity: 3, status: "DISPONIBLE" },
     });
@@ -102,18 +127,26 @@ describe("corregir el producto de un pendiente", () => {
     expect(result.rejection).toBeNull();
     const after = await prisma.pending.findUniqueOrThrow({ where: { id: pending.id } });
     expect(after.productId).toBe(productB);
-    expect(after.inventoryReadyQuantity).toBe(3);
-    expect(after.reservedInventoryQuantity).toBe(3);
-    expect(after.availabilityStatus).toBe("DISPONIBLE_PARCIAL");
-    expect(await reservedFor(pending.id, productB)).toBe(3);
+    expect(after.inventoryReadyQuantity).toBe(0);
+    expect(after.reservedInventoryQuantity).toBe(0);
+    expect(after.availabilityStatus).toBe("ESPERANDO");
+    expect(await reservedFor(pending.id, productB)).toBe(0);
+    expect(await availabilityEvents(pending.id)).toEqual([]);
 
     const open = await prisma.missingItem.findMany({
       where: { originId: pending.id, status: { in: ["FALTANTE", "PEDIDO", "EN_BODEGA"] } },
     });
     expect(open).toHaveLength(1);
-    expect(open[0]).toMatchObject({ productId: productB, quantity: 2 });
+    expect(open[0]).toMatchObject({ productId: productB, quantity: 5 });
     // The batch keeps its physical total.
     expect((await prisma.productBatch.findFirstOrThrow({ where: { productId: productB } })).quantity).toBe(3);
+
+    // Only an explicit entry of the new product makes it available.
+    await entryOnB(5);
+    const covered = await prisma.pending.findUniqueOrThrow({ where: { id: pending.id } });
+    expect(covered.inventoryReadyQuantity).toBe(5);
+    expect(covered.availabilityStatus).toBe("DISPONIBLE_COMPLETO");
+    expect(await availabilityEvents(pending.id)).toEqual([{ transitionKey: "DISPONIBLE_COMPLETO" }]);
   });
 
   it("sin stock del producto nuevo queda esperando con un faltante por todo", async () => {
@@ -131,7 +164,7 @@ describe("corregir el producto de un pendiente", () => {
     expect(open[0]).toMatchObject({ productId: productB, quantity: 4 });
   });
 
-  it("con entregas parciales reserva solo lo que falta entregar", async () => {
+  it("con entregas parciales no reserva del estante: faltante por lo que falta entregar", async () => {
     await prisma.productBatch.create({
       data: { productId: productB, batchCode: "B-3", quantity: 3, status: "DISPONIBLE" },
     });
@@ -157,15 +190,17 @@ describe("corregir el producto de un pendiente", () => {
 
     expect(result.rejection).toBeNull();
     const after = await prisma.pending.findUniqueOrThrow({ where: { id: created.id } });
-    expect(after.reservedInventoryQuantity).toBe(3);
-    expect(after.inventoryReadyQuantity).toBe(7);
+    // Delivered units stay counted as ready; nothing new is reserved.
+    expect(after.reservedInventoryQuantity).toBe(0);
+    expect(after.inventoryReadyQuantity).toBe(4);
     expect(after.availabilityStatus).toBe("DISPONIBLE_PARCIAL");
-    expect(await reservedFor(created.id, productB)).toBe(3);
+    expect(await reservedFor(created.id, productB)).toBe(0);
+    expect(await availabilityEvents(created.id)).toEqual([]);
     const open = await prisma.missingItem.findMany({
       where: { originId: created.id, status: { in: ["FALTANTE", "PEDIDO", "EN_BODEGA"] } },
     });
     expect(open).toHaveLength(1);
-    expect(open[0]).toMatchObject({ productId: productB, quantity: 3 });
+    expect(open[0]).toMatchObject({ productId: productB, quantity: 6 });
   });
 
   it("no le quita stock a otro pendiente del producto nuevo", async () => {
@@ -181,6 +216,9 @@ describe("corregir el producto de un pendiente", () => {
       createdById: ownerId,
       idempotencyKey: randomUUID(),
     });
+    // The holder's units come from an explicit entry, not from the shelf.
+    await entryOnB(2);
+    expect(await reservedFor(holder.id, productB)).toBe(2);
     const pending = await pendingOnA(2);
 
     await changeToB(pending);

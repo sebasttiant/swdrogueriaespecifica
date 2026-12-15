@@ -184,64 +184,71 @@ beforeEach(() => {
 });
 
 describe("registerPending", () => {
-  it("con stock suficiente: crea el pendiente y NO crea faltante", async () => {
+  // Confirmación explícita de bodega (S1-S2): el stock de estantería NO
+  // habilita a un pendiente nuevo. Nace ESPERANDO, sin reclamar ni bloquear
+  // lotes, con un faltante por TODO lo pedido; solo una entrada real lo cubre.
+  it("con stock suficiente en estante: nace esperando, no reclama lotes y pide todo", async () => {
     tx.pending.create.mockResolvedValue({ id: "pend_1" });
-    mockStock(10); // 10 >= 5 → sin déficit
+    tx.missingItem.create.mockResolvedValue({ id: "miss_1", quantity: 5, originId: "pend_1" });
+    mockStock(10); // 10 >= 5, pero el estante no autoriza facturar
 
     const result = await registerPending(baseInput);
 
     expect(result.pending.id).toBe("pend_1");
-    expect(result.missingQuantity).toBe(0);
-    expect(result.missingItem).toBeNull();
-    expect(tx.missingItem.create).not.toHaveBeenCalled();
+    expect(result.sellableStock).toBe(0);
+    expect(result.missingQuantity).toBe(5);
+    expect(result.missingItem?.id).toBe("miss_1");
+    expect(tx.missingItem.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ quantity: 5, originId: "pend_1" }),
+      }),
+    );
     expect(prismaMock.$transaction).toHaveBeenCalledTimes(1);
     // Registrar el pedido de un cliente NO puede mover el conteo físico del
     // lote: el inventario de la droguería solo baja cuando hay una venta.
     expect(tx.productBatch.update).not.toHaveBeenCalled();
-    expect(tx.pending.update).toHaveBeenCalledWith(
-      expect.objectContaining({
-        data: expect.objectContaining({
-          inventoryReadyQuantity: 5,
-          reservedInventoryQuantity: 5,
-        }),
-      }),
-    );
+    // Ni lo lee con candado ni lo reserva: el alta no toca `product_batches`.
+    expect(tx.$queryRaw).not.toHaveBeenCalled();
+    expect(tx.pendingInventoryReservation.upsert).not.toHaveBeenCalled();
+    // Los contadores quedan en los defaults del alta (0, 0, ESPERANDO).
+    expect(tx.pending.update).not.toHaveBeenCalled();
   });
 
-  it("no promete dos veces las mismas unidades a dos clientes", async () => {
+  it("no promete unidades del estante a ningún cliente al nacer", async () => {
     tx.pending.create.mockResolvedValue({ id: "pend_b" });
-    tx.missingItem.create.mockResolvedValue({ id: "miss_b", quantity: 4 });
-    // 5 en estantería, 4 ya comprometidas con otro pendiente abierto: a este
-    // pedido de 5 solo le queda 1, y los otros 4 hay que comprarlos.
+    tx.missingItem.create.mockResolvedValue({ id: "miss_b", quantity: 5 });
+    // 5 en estantería, 4 ya comprometidas con otro pendiente abierto: antes le
+    // quedaba 1; ahora no toma ninguna y las 5 se piden a bodega.
     mockStock(5, 4);
 
     const result = await registerPending(baseInput);
 
-    expect(result.sellableStock).toBe(1);
-    expect(result.missingQuantity).toBe(4);
+    expect(result.sellableStock).toBe(0);
+    expect(result.missingQuantity).toBe(5);
     expect(tx.productBatch.update).not.toHaveBeenCalled();
+    expect(tx.pendingInventoryReservation.upsert).not.toHaveBeenCalled();
   });
 
-  it("con stock insuficiente: crea el pendiente y un faltante por el déficit", async () => {
+  it("con stock insuficiente en estante: el faltante es por TODO lo pedido, no por el déficit", async () => {
     tx.pending.create.mockResolvedValue({ id: "pend_2" });
     tx.missingItem.create.mockResolvedValue({
       id: "miss_1",
       productId: "prod_1",
-      quantity: 3,
+      quantity: 5,
       originId: "pend_2",
     });
-    mockStock(2); // requested 5 - stock 2 = déficit 3
+    mockStock(2); // antes: déficit 3; ahora el estante no cuenta
 
     const result = await registerPending(baseInput);
 
     expect(result.pending.id).toBe("pend_2");
-    expect(result.missingQuantity).toBe(3);
+    expect(result.missingQuantity).toBe(5);
     expect(result.missingItem?.id).toBe("miss_1");
     expect(tx.missingItem.create).toHaveBeenCalledTimes(1);
-    // El faltante se crea por el déficit y enlazado al pendiente origen.
+    // El faltante se crea por todo lo pedido y enlazado al pendiente origen.
     expect(tx.missingItem.create).toHaveBeenCalledWith(
       expect.objectContaining({
-        data: expect.objectContaining({ quantity: 3, originId: "pend_2" }),
+        data: expect.objectContaining({ quantity: 5, originId: "pend_2" }),
       }),
     );
     // Ambas escrituras en la misma transacción y sobre el mismo tx client.
@@ -493,11 +500,12 @@ describe("registerPending", () => {
 });
 
 // --------------------------------------------------------------------------
-// A pending that is born with stock already reserved is AVAILABLE from its
-// first second. Production evidence (L2): those pendings never got an
-// availability event, so neither the creator nor supervision was ever told the
-// order could be invoiced. The canonical notice is the same one an inventory
-// entry emits later, written in the registration transaction.
+// Explicit warehouse confirmation (S1-S2). A pending used to be born AVAILABLE
+// when shelf stock covered it, and registration enqueued the availability
+// notice. Production showed that historical batch quantity is not fresh enough
+// to authorize invoicing ("aparece en amarillo como si ya hubiese llegado"), so
+// registration now never makes a pending available and never enqueues
+// `pending.availability.*`. Only an explicit inventory entry does.
 // --------------------------------------------------------------------------
 describe("registerPending · availability notice at creation", () => {
   beforeEach(() => {
@@ -519,62 +527,43 @@ describe("registerPending · availability notice at creation", () => {
     tx.pending.findUnique.mockResolvedValue({ id, createdById });
   }
 
-  it("fully covered at creation enqueues the full availability notice for the creator", async () => {
+  it("shelf stock covering it at creation enqueues no full availability notice", async () => {
     pendingCreatedBy("pend_ready", "user_1");
+    tx.missingItem.create.mockResolvedValue({ id: "miss_r", quantity: 5 });
     mockStock(10);
 
-    await registerPending(baseInput);
+    const result = await registerPending(baseInput);
 
-    expect(tx.notificationOutbox.create).toHaveBeenCalledTimes(1);
-    expect(tx.notificationOutbox.create).toHaveBeenCalledWith({
-      data: expect.objectContaining({
-        recipientId: "user_1",
-        eventType: "pending.availability.full",
-        aggregateType: "Pending",
-        aggregateId: "pend_ready",
-        transitionKey: "DISPONIBLE_COMPLETO",
-      }),
-    });
-    // Same transaction as the registration, never the global client.
+    expect(result.sellableStock).toBe(0);
+    expect(tx.notificationOutbox.findUnique).not.toHaveBeenCalled();
+    expect(tx.notificationOutbox.create).not.toHaveBeenCalled();
+    expect(tx.pending.update).not.toHaveBeenCalled();
     expect(prismaMock.$transaction).toHaveBeenCalledTimes(1);
   });
 
-  it("partially covered at creation enqueues the partial availability notice", async () => {
+  it("shelf stock partially covering it at creation enqueues no partial availability notice", async () => {
     pendingCreatedBy("pend_partial", "user_1");
-    tx.missingItem.create.mockResolvedValue({ id: "miss_p", quantity: 3 });
+    tx.missingItem.create.mockResolvedValue({ id: "miss_p", quantity: 5 });
     mockStock(2);
 
     await registerPending(baseInput);
 
-    expect(tx.notificationOutbox.create).toHaveBeenCalledTimes(1);
-    expect(tx.notificationOutbox.create).toHaveBeenCalledWith({
-      data: expect.objectContaining({
-        eventType: "pending.availability.partial",
-        transitionKey: "DISPONIBLE_PARCIAL",
-        aggregateId: "pend_partial",
-      }),
-    });
+    expect(tx.notificationOutbox.create).not.toHaveBeenCalled();
   });
 
-  it("a ready pending without a creator registers fine and its notice reaches supervision", async () => {
-    // S2: "creator and supervisors". There is no creator to notify, but
-    // supervision must still learn the order can be invoiced.
+  it("an ownerless pending with shelf stock registers waiting and notifies nobody", async () => {
+    // The supervision fan-out belongs to the explicit entry that makes the
+    // pending available, never to registration.
     pendingCreatedBy("pend_orphan", null);
-    tx.user.findMany.mockResolvedValueOnce([{ id: "sup-1" }]);
+    tx.missingItem.create.mockResolvedValue({ id: "miss_o", quantity: 5 });
     mockStock(10);
 
     const result = await registerPending({ ...baseInput, createdById: undefined });
 
     expect(result.pending.id).toBe("pend_orphan");
-    expect(tx.notificationOutbox.create).toHaveBeenCalledTimes(1);
-    expect(tx.notificationOutbox.create).toHaveBeenCalledWith({
-      data: expect.objectContaining({
-        recipientId: "sup-1",
-        eventType: "pending.availability.full",
-        aggregateId: "pend_orphan",
-        transitionKey: "DISPONIBLE_COMPLETO",
-      }),
-    });
+    expect(result.missingQuantity).toBe(5);
+    expect(tx.user.findMany).not.toHaveBeenCalled();
+    expect(tx.notificationOutbox.create).not.toHaveBeenCalled();
   });
 
   it("a ready pending with a creator never fans out to supervision", async () => {
@@ -616,10 +605,10 @@ describe("registerPending · availability notice at creation", () => {
     expect(tx.notificationOutbox.create).not.toHaveBeenCalled();
   });
 
-  it("a notice already enqueued for the same transition is reused, not duplicated", async () => {
+  it("registration never reads or writes the outbox, even if a matching notice exists", async () => {
     pendingCreatedBy("pend_ready", "user_1");
+    tx.missingItem.create.mockResolvedValue({ id: "miss_e", quantity: 5 });
     mockStock(10);
-    // The stored fingerprint matches the canonical one, so this is a replay.
     const { fingerprintOf } = await import(
       "@/server/repositories/notification-outbox.repository"
     );
@@ -633,7 +622,7 @@ describe("registerPending · availability notice at creation", () => {
 
     await registerPending(baseInput);
 
-    expect(tx.notificationOutbox.findUnique).toHaveBeenCalledTimes(1);
+    expect(tx.notificationOutbox.findUnique).not.toHaveBeenCalled();
     expect(tx.notificationOutbox.create).not.toHaveBeenCalled();
   });
 });
@@ -2716,13 +2705,12 @@ describe("updatePending", () => {
   });
 
   // ------------------------------------------------------------------------
-  // A product or quantity correction rebuilds the claim against the shelf
-  // (`reclaimPendingStock`). When that rebuild leaves the pending AVAILABLE it
-  // is the same availability transition an inventory entry or a ready-at-
-  // capture registration produces, so it must enqueue the same canonical
-  // notice, in the same transaction, deduplicated by the transition key.
+  // A product or quantity correction is not a warehouse event. Historical
+  // shelf stock must not make the pending available or enqueue a notice; only
+  // an explicit entry may do that. Decreases may retain an already explicit
+  // reservation, which is covered by the reservation-resize tests.
   // ------------------------------------------------------------------------
-  describe("availability notice when the claim is rebuilt", () => {
+  describe("no availability notice from historical stock during correction", () => {
     // The outbox as the unique index sees it: one row per recipient,
     // aggregate and transition key. A repeated transition finds its row.
     let outbox: Map<string, Record<string, unknown>>;
@@ -2791,57 +2779,43 @@ describe("updatePending", () => {
       );
     }
 
-    it("a quantity correction that the shelf covers enqueues the full notice for the creator", async () => {
+    it("a quantity increase covered by historical stock enqueues no notice", async () => {
       lockedWithShelf(20);
 
       await updatePending({ ...correction, ...OWNER }, now);
 
-      expect(enqueued()).toEqual([
-        expect.objectContaining({
-          recipientId: "op-1",
-          eventType: "pending.availability.full",
-          aggregateType: "Pending",
-          aggregateId: "pend-1",
-          transitionKey: "DISPONIBLE_COMPLETO",
-        }),
-      ]);
-      // Inside the correction's transaction, never through the global client.
+      expect(enqueued()).toEqual([]);
+      expect(tx.notificationOutbox.findUnique).not.toHaveBeenCalled();
       expect(prismaMock.$transaction).toHaveBeenCalledTimes(1);
     });
 
-    it("a product change that lands on stock enqueues the notice", async () => {
+    it("a product change that lands on historical stock enqueues no notice", async () => {
       lockedWithShelf(20);
 
       await updatePending({ ...correction, productId: "prod-2", ...MANAGER }, now);
 
-      expect(enqueued()).toEqual([
-        expect.objectContaining({ recipientId: "op-1", transitionKey: "DISPONIBLE_COMPLETO" }),
-      ]);
+      expect(enqueued()).toEqual([]);
+      expect(tx.notificationOutbox.findUnique).not.toHaveBeenCalled();
     });
 
-    it("a correction the shelf covers only in part enqueues the partial notice", async () => {
+    it("partial historical stock also enqueues no notice", async () => {
       lockedWithShelf(5);
 
       await updatePending({ ...correction, ...OWNER }, now);
 
-      expect(enqueued()).toEqual([
-        expect.objectContaining({
-          eventType: "pending.availability.partial",
-          transitionKey: "DISPONIBLE_PARCIAL",
-        }),
-      ]);
+      expect(enqueued()).toEqual([]);
+      expect(tx.notificationOutbox.findUnique).not.toHaveBeenCalled();
     });
 
-    it("repeating the same transition never creates a second notice", async () => {
+    it("repeated corrections never create a warehouse notice", async () => {
       lockedWithShelf(20);
       await updatePending({ ...correction, ...OWNER }, now);
 
-      // A second correction of the same pending that also ends complete.
       lockedWithShelf(20, { quantity: 12 });
       await updatePending({ ...correction, quantity: 11, ...OWNER }, now);
 
-      expect(tx.notificationOutbox.create).toHaveBeenCalledTimes(1);
-      expect(outbox.size).toBe(1);
+      expect(tx.notificationOutbox.create).not.toHaveBeenCalled();
+      expect(outbox.size).toBe(0);
     });
 
     it("a rebuild that leaves the pending without stock enqueues nothing", async () => {
@@ -2861,14 +2835,14 @@ describe("updatePending", () => {
       expect(tx.notificationOutbox.create).not.toHaveBeenCalled();
     });
 
-    it("an ownerless pending made available by the rebuild reaches supervision", async () => {
+    it("an ownerless pending also produces no supervision notice without a warehouse event", async () => {
       lockedWithShelf(20, { createdById: null });
       tx.user.findMany.mockResolvedValue([{ id: "adm-1" }, { id: "sup-1" }]);
 
       await updatePending({ ...correction, ...MANAGER }, now);
 
-      expect(enqueued().map((data) => data.recipientId)).toEqual(["adm-1", "sup-1"]);
-      expect(enqueued().every((data) => data.transitionKey === "DISPONIBLE_COMPLETO")).toBe(true);
+      expect(enqueued()).toEqual([]);
+      expect(tx.user.findMany).not.toHaveBeenCalled();
     });
   });
 });
