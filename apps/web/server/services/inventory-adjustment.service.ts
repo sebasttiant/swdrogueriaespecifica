@@ -210,7 +210,7 @@ export async function adjustBatchQuantity(
     // Si el estante baja por debajo de reservas viejas, primero se recortan
     // esas filas (pendientes más nuevos primero). El ajuste CORRIGE la
     // realidad: no puede quedar bloqueado por una promesa que el estante ya
-    // no sostiene. El reclamo de `inventoryReadyQuantity` viene después.
+    // no sostiene. El recorte de `inventoryReadyQuantity` viene después.
     if (quantityDelta < 0) {
       await trimBatchReservationsToCap(tx, input.batchId, quantityAfter);
     }
@@ -250,6 +250,10 @@ export async function adjustBatchQuantity(
       context: { userId: input.actorId },
     });
 
+    // Solo un ajuste NEGATIVO recorta promesas, y solo hacia abajo (S8): el
+    // reconcile libera lo que el estante ya no sostiene, nunca reserva stock
+    // ni habilita a un pendiente que espera. Un ajuste positivo no toca
+    // pendientes: solo una entrada explícita de bodega los habilita (S2).
     let clampedPendingIds: string[] = [];
     if (quantityDelta < 0) {
       const reconciled = await reconcilePendingClaimsForProduct(tx, {
