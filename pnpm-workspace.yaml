@@ -9,13 +9,15 @@ packages:
 #   uuid <11.1.1             -> bounds check (vía exceljs). MAJOR 8->11: exceljs
 #     4.4.0 usa solo `uuidv4()` (no v3/v5/v6 con buf), verificado con smoke test
 #     + prueba E2E del export .xlsx antes de mergear.
-#   brace-expansion 1.x/2.x/5.x -> DoS (GHSA-6j4f-fj2g-mc7p, GHSA-qhr7-859c-m2p7,
-#     GHSA-q2hr-2g5m-vwhr): cada parche queda en su major (minimatch)
+#   brace-expansion 1.x/2.x/5.x -> DoS (GHSA-6j4f-fj2g-mc7p,
+#     GHSA-qhr7-859c-m2p7, GHSA-q2hr-2g5m-vwhr): cada parche queda en su major
+#     (minimatch)
 #   browserslist <4.28.7     -> GHSA-c83g-rgw3-j3cx / GHSA-73wf-gq98-2v4g
 #   fast-uri <3.1.8          -> GHSA-qw65-cvwx-89v3, GHSA-58mr-gqgx-xq4g y
 #     GHSA-hrr3-gc8f-f4qj en AJV (vía Prisma; 7.10.0 es el último 7.x estable)
 #   js-yaml <4.3.2           -> GHSA-2883-xcg3-v3hh y anteriores del 4.x
-#   mysql2 <3.23.1           -> GHSA-3f6p-5ww8-9rcr + GHSA-rgwj-5xj2-c3m3 (CLI de Prisma)
+#   mysql2 <3.23.1           -> GHSA-3f6p-5ww8-9rcr +
+#     GHSA-rgwj-5xj2-c3m3 (CLI de Prisma)
 #   nanoid <3.3.18           -> GHSA-2v37-7h3g-55p8
 #   deepmerge-ts 7.x (solo bajo @prisma/config) -> GHSA-ggr8-5vv4-36mx, parche
 #     solo en 8.x. Prisma lo usa como `merger` de c12 con dos objetos planos.
@@ -25,9 +27,10 @@ packages:
 #     `next/image`, así que viaja dentro de la imagen que se despliega: la
 #     encontró Trivy sobre la imagen, no solo sobre el lockfile. Publicada
 #     2026-09-27.
-#   vite <8.2.4             -> GHSA-587h-7wmj-h5pm (HIGH), vía vitest. Es
-#     toolchain de pruebas y no entra en la imagen, pero corre en CI sobre el
-#     código del repositorio. Publicada 2026-10-06.
+#   vite >=8.2.0 <8.2.6    -> GHSA-p4f5-76q4-ffq7 (CRITICAL), RCE en el
+#     servidor de desarrollo expuesto a red, vía vitest. Se fija 8.2.6,
+#     primera versión corregida; es toolchain de pruebas y no entra en la
+#     imagen.
 #   undici <8.12.2          -> DoS por content-encodings excesivos (HIGH), vía
 #     vitest > jsdom. Toolchain de pruebas, no entra en la imagen. Se fija
 #     8.12.2 (publicada 2026-10-15) y no 8.12.3: esa tiene 6 días y queda por
@@ -61,7 +64,7 @@ overrides:
   "@prisma/config@7.10.0>deepmerge-ts": "8.0.2"
   "source-map-js@<1.2.2": "1.2.2"
   "sharp@<0.35.5": "0.35.5"
-  "vite@>=8.2.0 <8.2.4": "8.2.4"
+  "vite@>=8.2.0 <8.2.6": "8.2.6"
   "undici@>=8.0.0 <8.12.2": "8.12.2"
   "effect@<=3.22.0": "3.22.4"
   "cross-spawn@>=7.0.0 <7.1.0": "7.1.2"
@@ -103,7 +106,8 @@ allowBuilds:
   unrs-resolver: true
 
 # Venían de `.npmrc`, pero desde pnpm 11 ese archivo solo aporta auth/registry:
-# ahí eran inertes. `package-manager-strict` se eliminó y su valor era el default.
+# ahí eran inertes. `package-manager-strict` se eliminó y su valor era el
+# default.
 engineStrict: true
 preferFrozenLockfile: true
 

@@ -1,5 +1,11 @@
 /**
- * Reclama pendientes abiertos cuya promesa supera el stock físico.
+ * Recorta pendientes abiertos cuya promesa supera el stock físico.
+ *
+ * Solo libera (S8): baja reservas y "listo" a lo que el estante todavía
+ * sostiene y abre el faltante por la diferencia. Nunca reserva stock
+ * histórico, nunca sube la disponibilidad y nunca encola avisos
+ * `pending.availability.*`; solo una entrada explícita de bodega habilita
+ * un pendiente.
  *
  *   docker compose run --rm --no-deps repair-claims --actor=<user id>
  *   docker compose run --rm --no-deps repair-claims --actor=<user id> --apply
