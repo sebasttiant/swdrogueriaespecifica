@@ -137,6 +137,7 @@ afterEach(async () => {
     create: { id: 1, cutoverAt: originalCutover },
   });
   await prisma.operationalCommand.deleteMany({ where: { commandType: INVENTORY_INVARIANT_REPAIR_COMMAND } });
+  await prisma.notificationOutbox.deleteMany({ where: { recipientId: actorId } });
   await prisma.pendingInventoryReservation.deleteMany({ where: { batch: { productId: { in: productIds } } } });
   await prisma.inventoryAllocation.deleteMany({ where: { missingItem: { productId: { in: productIds } } } });
   await prisma.missingItem.deleteMany({ where: { productId: { in: productIds } } });
@@ -166,7 +167,11 @@ describe("repairInventoryInvariant · dry-run", () => {
 });
 
 describe("repairInventoryInvariant · apply", () => {
-  it("restores the subtracted units and reserves the uncovered promise (MINOXITEN)", async () => {
+  // S8 supersedes the old "reserves the uncovered promise": the 2 historical
+  // units were promised at registration without a reservation, exactly the
+  // phantom claim S1/S2 forbid. The repair restores the reception units and
+  // keeps the reception-backed reservation, but releases the unbacked part.
+  it("restores the subtracted units and releases the uncovered promise (MINOXITEN)", async () => {
     const s = await seedMinoxiten();
     const plan = await repairInventoryInvariant({ actorId, apply: false });
 
@@ -177,12 +182,17 @@ describe("repairInventoryInvariant · apply", () => {
     expect(b.quantity).toBe(6);
     const reserved = async (pendingId: string) =>
       (await prisma.pendingInventoryReservation.aggregate({ where: { pendingId }, _sum: { quantity: true } }))._sum.quantity;
-    expect(await reserved(s.olderId)).toBe(4);
+    expect(await reserved(s.olderId)).toBe(2);
     expect(await reserved(s.newerId)).toBe(1);
     const older = await prisma.pending.findUniqueOrThrow({ where: { id: s.olderId } });
-    expect(older.inventoryReadyQuantity).toBe(4);
-    expect(older.reservedInventoryQuantity).toBe(4);
-    expect(older.availabilityStatus).toBe("DISPONIBLE_COMPLETO");
+    expect(older.inventoryReadyQuantity).toBe(2);
+    expect(older.reservedInventoryQuantity).toBe(2);
+    expect(older.availabilityStatus).toBe("DISPONIBLE_PARCIAL");
+    const missing = await prisma.missingItem.findFirst({ where: { originId: s.olderId, status: "FALTANTE" } });
+    expect(missing?.quantity).toBe(2);
+    const newer = await prisma.pending.findUniqueOrThrow({ where: { id: s.newerId } });
+    expect(newer.inventoryReadyQuantity).toBe(1);
+    expect(newer.availabilityStatus).toBe("DISPONIBLE_COMPLETO");
 
     const restoreAudits = await prisma.auditLog.findMany({
       where: { action: AUDIT_ACTIONS.INVENTORY_INVARIANT_RESTORE, entityId: s.batchId },
@@ -192,20 +202,24 @@ describe("repairInventoryInvariant · apply", () => {
     expect(restoreAudits[0]?.after).toMatchObject({ quantity: 6, restoredUnits: 3 });
   });
 
-  it("keeps the oldest promise and turns the unsupported one into a missing item", async () => {
+  // S8 supersedes the old "keeps the oldest promise": neither promise has a
+  // reservation row, so neither is backed by a warehouse entry. The repair
+  // releases both into missing items instead of claiming the historical unit.
+  it("releases every unbacked promise into a missing item, oldest included", async () => {
     const s = await seedOverPromised();
     const plan = await repairInventoryInvariant({ actorId, apply: false });
 
     await repairInventoryInvariant({ actorId, apply: true, expectedFingerprint: plan.fingerprint });
 
-    const older = await prisma.pending.findUniqueOrThrow({ where: { id: s.olderId } });
-    const newer = await prisma.pending.findUniqueOrThrow({ where: { id: s.newerId } });
-    expect(older.inventoryReadyQuantity).toBe(1);
-    expect(newer.inventoryReadyQuantity).toBe(0);
-    expect(newer.reservedInventoryQuantity).toBe(0);
-    expect(newer.availabilityStatus).toBe("ESPERANDO");
-    const missing = await prisma.missingItem.findFirst({ where: { originId: s.newerId, status: "FALTANTE" } });
-    expect(missing?.quantity).toBe(1);
+    for (const id of [s.olderId, s.newerId]) {
+      const row = await prisma.pending.findUniqueOrThrow({ where: { id } });
+      expect(row.inventoryReadyQuantity).toBe(0);
+      expect(row.reservedInventoryQuantity).toBe(0);
+      expect(row.availabilityStatus).toBe("ESPERANDO");
+      const missing = await prisma.missingItem.findFirst({ where: { originId: id, status: "FALTANTE" } });
+      expect(missing?.quantity).toBe(1);
+    }
+    expect(await prisma.pendingInventoryReservation.count({ where: { batchId: s.batchId } })).toBe(0);
     // Physical stock is not invented: the batch keeps its single unit.
     expect((await prisma.productBatch.findUniqueOrThrow({ where: { id: s.batchId } })).quantity).toBe(1);
   });
@@ -248,6 +262,39 @@ describe("repairInventoryInvariant · apply", () => {
     ).rejects.toThrow("audit unavailable");
 
     expect(await snapshot()).toEqual(before);
+  });
+});
+
+// S8: the repair may only trim/release. A promise with no reservation row is
+// exactly the registration-time claim on historical stock that S1/S2 forbid,
+// and an invoiced-without-stock pending is still waiting for the warehouse.
+describe("repairInventoryInvariant · never claims historical stock (S8)", () => {
+  it("releases unbacked promises, does not raise a waiting invoiced pending, and enqueues no availability notice", async () => {
+    const productId = await product("HISTORICO");
+    const b = await batch(productId, 5);
+    const promised = await pending(productId, 2, 2, hoursAgo(3));
+    const invoiced = await pending(productId, 3, 0, hoursAgo(2));
+    await prisma.pending.update({ where: { id: invoiced.id }, data: { invoicedQuantity: 2 } });
+
+    const plan = await repairInventoryInvariant({ actorId, apply: false });
+    expect(plan.blockers).toEqual([]);
+    await repairInventoryInvariant({ actorId, apply: true, expectedFingerprint: plan.fingerprint });
+
+    for (const id of [promised.id, invoiced.id]) {
+      const row = await prisma.pending.findUniqueOrThrow({ where: { id } });
+      expect(row.inventoryReadyQuantity).toBe(0);
+      expect(row.reservedInventoryQuantity).toBe(0);
+      expect(row.availabilityStatus).toBe("ESPERANDO");
+      expect(
+        await prisma.notificationOutbox.count({
+          where: { aggregateId: id, eventType: { startsWith: "pending.availability." } },
+        }),
+      ).toBe(0);
+    }
+    expect(await prisma.pendingInventoryReservation.count({ where: { batchId: b.id } })).toBe(0);
+    expect((await prisma.productBatch.findUniqueOrThrow({ where: { id: b.id } })).quantity).toBe(5);
+    const open = await prisma.missingItem.findFirst({ where: { originId: promised.id, status: "FALTANTE" } });
+    expect(open?.quantity).toBe(2);
   });
 });
 
@@ -339,8 +386,9 @@ describe("repairInventoryInvariant · fingerprint", () => {
     const second = await repairInventoryInvariant({ actorId, apply: false });
     expect(second.fingerprint).toBe(first.fingerprint);
 
-    // A lot that expires sooner appears: counters stay the same, but the
-    // rebuilt reservations would now sit on the new lot.
+    // A lot that expires sooner appears: the repair never moves reservations
+    // onto it (S8), but the post-state includes every lot of the product, so
+    // the reviewed fingerprint no longer describes the database.
     await prisma.productBatch.create({
       data: { productId: s.productId, batchCode: "B-SOON", quantity: 10, status: "DISPONIBLE", expiresAt: new Date(Date.now() + 30 * 86_400_000) },
     });

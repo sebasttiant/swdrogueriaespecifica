@@ -20,9 +20,12 @@ import {
 //   1. every live reservation proven to come from a reception (its inventory
 //      allocation was written in the same transaction) is added back to the
 //      batch it points to;
-//   2. the promises of every affected product are rebuilt against the
-//      corrected physical stock, oldest pending first. What the shelf cannot
-//      back is clamped and becomes a missing item instead of a false "ready".
+//   2. the promises of every affected product are trimmed to what their live
+//      reservations still back on the corrected physical stock (newest
+//      pending trimmed first). What is not backed is released and becomes a
+//      missing item instead of a false "ready". Since S8 this step never
+//      reserves stock: a promise without a reservation row was a
+//      registration-time claim on historical stock, not a warehouse entry.
 //
 // It fails closed: a reservation without reception evidence, one owned by a
 // terminal pending, one on another product's batch, or a batch physically
@@ -378,7 +381,7 @@ async function runRepair(
       productId,
       actorId: input.actorId,
       writeAudit,
-      reason: "Issue #332: rebuild reservations against the physical total",
+      reason: "Issue #332: trim reservations to the physical total (release-only)",
     });
   }
   const after = new Map((await openPendingsOf(tx, productIds)).map((row) => [row.id, row]));
