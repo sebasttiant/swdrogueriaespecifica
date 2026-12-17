@@ -237,7 +237,30 @@ export async function reconcilePendingClaimsForProduct(
     if (row.batchProductId !== input.productId || !row.usable) kept.set(row.id, 0);
   }
 
-  // 2. No lot may hold more reserved than its physical quantity. Units held
+  // 2. A pending never keeps more than it still promises: what is ready and
+  //    not delivered, what is still owed, and its own reserved counter. This
+  //    runs BEFORE the shared lot trim, so an older pending's invalid excess
+  //    is released first and never evicts a newer pending's valid units.
+  for (const pending of pendings) {
+    const cap = Math.max(
+      Math.min(
+        pending.inventoryReadyQuantity - pending.deliveredQuantity,
+        pending.quantity - pending.deliveredQuantity,
+        pending.reservedInventoryQuantity,
+      ),
+      0,
+    );
+    const own = rows.filter((row) => row.pendingId === pending.id);
+    let excess = own.reduce((sum, row) => sum + (kept.get(row.id) ?? 0), 0) - cap;
+    for (const row of own) {
+      if (excess <= 0) break;
+      const remove = Math.min(kept.get(row.id) ?? 0, excess);
+      kept.set(row.id, (kept.get(row.id) ?? 0) - remove);
+      excess -= remove;
+    }
+  }
+
+  // 3. No lot may hold more reserved than its physical quantity. Units held
   //    by rows this routine does not own (terminal or other-product pendings)
   //    count against the cap but are never touched here.
   const rowIds = new Set(rows.map((row) => row.id));
@@ -261,27 +284,6 @@ export async function reconcilePendingClaimsForProduct(
     for (const row of rows) {
       if (excess <= 0) break;
       if (row.batchId !== batchId) continue;
-      const remove = Math.min(kept.get(row.id) ?? 0, excess);
-      kept.set(row.id, (kept.get(row.id) ?? 0) - remove);
-      excess -= remove;
-    }
-  }
-
-  // 3. A pending never keeps more than it still promises: what is ready and
-  //    not delivered, what is still owed, and its own reserved counter.
-  for (const pending of pendings) {
-    const cap = Math.max(
-      Math.min(
-        pending.inventoryReadyQuantity - pending.deliveredQuantity,
-        pending.quantity - pending.deliveredQuantity,
-        pending.reservedInventoryQuantity,
-      ),
-      0,
-    );
-    const own = rows.filter((row) => row.pendingId === pending.id);
-    let excess = own.reduce((sum, row) => sum + (kept.get(row.id) ?? 0), 0) - cap;
-    for (const row of own) {
-      if (excess <= 0) break;
       const remove = Math.min(kept.get(row.id) ?? 0, excess);
       kept.set(row.id, (kept.get(row.id) ?? 0) - remove);
       excess -= remove;

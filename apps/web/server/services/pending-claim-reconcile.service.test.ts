@@ -238,6 +238,38 @@ describe("reconcilePendingClaimsForProduct · trims what the shelf no longer bac
     expect(tx.pending.update).toHaveBeenCalledTimes(1);
   });
 
+  it("caps each pending before the lot trim: an older over-reservation cannot evict a newer valid one", async () => {
+    // Lot of 5. The older pending holds a 5-unit row but its counters say 2;
+    // the newer pending holds a valid 2-unit row. Capping the older one to 2
+    // first leaves 4 reserved on a lot of 5, so nothing else must be trimmed.
+    shelf(
+      5,
+      [
+        openPending({ id: "old", quantity: 5, inventoryReadyQuantity: 2, reservedInventoryQuantity: 2, availabilityStatus: "DISPONIBLE_PARCIAL" }),
+        openPending({ id: "new", quantity: 2, inventoryReadyQuantity: 2, reservedInventoryQuantity: 2, availabilityStatus: "DISPONIBLE_COMPLETO" }),
+      ],
+      [
+        row({ id: "res-new", pendingId: "new", quantity: 2, batchQuantity: 5 }),
+        row({ id: "res-old", pendingId: "old", quantity: 5, batchQuantity: 5 }),
+      ],
+    );
+
+    const result = await reconcile();
+
+    // Only the older row shrinks, to its own counter; the newer row is kept.
+    expect(tx.pendingInventoryReservation.update).toHaveBeenCalledTimes(1);
+    expect(tx.pendingInventoryReservation.update).toHaveBeenCalledWith({ where: { id: "res-old" }, data: { quantity: 2 } });
+    expect(tx.pendingInventoryReservation.delete).not.toHaveBeenCalled();
+    // Neither pending is raised: the older keeps 2 ready, the newer is untouched.
+    expect(result.clampedPendingIds).toEqual(["old"]);
+    expect(tx.pending.update).toHaveBeenCalledTimes(1);
+    expect(tx.pending.update).toHaveBeenCalledWith({
+      where: { id: "old" },
+      data: { inventoryReadyQuantity: 2, reservedInventoryQuantity: 2, availabilityStatus: "DISPONIBLE_PARCIAL" },
+    });
+    expect(outbox.enqueuePendingAvailabilityNotification).not.toHaveBeenCalled();
+  });
+
   it("a reservation on a lot that cannot back it (quarantine/expired or another product) is released", async () => {
     shelf(
       0,
