@@ -29,7 +29,8 @@
     "db:repair:invariante": "tsx prisma/repair-inventory-invariant.ts",
     "db:normalize:orion": "tsx prisma/normalize-orion-codes.ts",
     "db:merge:orion": "tsx prisma/merge-orion-conflicts.ts",
-    "db:reconcile:claims": "tsx prisma/reconcile-pending-claims.ts"
+    "db:reconcile:claims": "tsx prisma/reconcile-pending-claims.ts",
+    "db:release:reservas-fantasma": "tsx prisma/release-phantom-claims.ts"
   },
   "dependencies": {
     "@node-rs/argon2": "2.2.1",

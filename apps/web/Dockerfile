@@ -109,6 +109,15 @@ ENV PATH="/app/apps/web/node_modules/.bin:/app/node_modules/.bin:$PATH"
 USER node
 ENTRYPOINT ["node_modules/.bin/tsx", "prisma/repair-inventory-invariant.ts"]
 
+# ---------- S9: release phantom reservations of an explicit pending list ----------
+# Dry-run by default. `--apply` needs CONFIRM_REPAIR_APPLY plus DEPLOY_TARGET ==
+# HOST_HOSTNAME, both passed per invocation with `docker compose run -e`.
+FROM builder AS release-phantom-claims
+WORKDIR /app/apps/web
+ENV PATH="/app/apps/web/node_modules/.bin:/app/node_modules/.bin:$PATH"
+USER node
+ENTRYPOINT ["node_modules/.bin/tsx", "prisma/release-phantom-claims.ts"]
+
 # ---------- runner ----------
 FROM node:24.22.1-trixie-slim AS runner
 WORKDIR /app
