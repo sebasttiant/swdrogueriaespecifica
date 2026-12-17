@@ -27,8 +27,9 @@ ejecuta nada por sí mismo: cada paso lo corre una persona.
   vuelva a aparecer en Abastecimiento:
   - si no hay faltante abierto, lo crea con el mismo `createMissingItem` que usa
     el alta (FALTANTE, a nombre del dueño del pendiente);
-  - si hay uno abierto (FALTANTE, PEDIDO o EN_BODEGA), lo amplía hasta el total
-    adeudado y conserva su estado.
+  - si hay uno abierto (FALTANTE o PEDIDO), lo amplía hasta el total adeudado
+    y conserva su estado. Uno `EN_BODEGA` no se toca: rechaza el id (ver
+    `ARRIVED_AT_WAREHOUSE`).
 - Escribe una auditoría `pending.update` con canal `release-phantom-claims`. El
   `before` y el `after` guardan los contadores, las reservas borradas (lote y
   cantidad) y el faltante.
@@ -42,7 +43,7 @@ ejecuta nada por sí mismo: cada paso lo corre una persona.
 | `TERMINAL` | El pendiente está `ENTREGADO`, `CANCELADO` o `CLOSED_PARTIAL`. |
 | `DELIVERED` | Tiene entregas registradas. |
 | `INVOICED` | Ya se facturó contra la reserva. |
-| `ARRIVED_AT_WAREHOUSE` | Bodega marcó la llegada física (`LLEGO_BODEGA`). Corresponde cargar la entrada, no liberar. |
+| `ARRIVED_AT_WAREHOUSE` | Bodega marcó la llegada física: el pendiente está en `LLEGO_BODEGA`, o tiene un faltante abierto en `EN_BODEGA` (una llegada parcial puede no haber cambiado la disponibilidad). Corresponde cargar la entrada, no liberar. |
 | `ENTRY_BACKED_RESERVATION` | Una reserva usa un lote con una entrada creada **en o después** del alta del pendiente. Eso es una llegada real. |
 | `UNLINKED_LATER_ENTRY` | Hay entradas del mismo producto, posteriores al alta, sin lote vinculado. No se puede descartar que respalden la reserva. |
 | `ENTRY_ALLOCATION` | Una entrada ya le asignó unidades al pendiente o a su faltante. |
@@ -217,14 +218,27 @@ verificado, el runbook se detiene acá.
 2. Corré el diagnóstico del paso 2 sobre la copia restaurada y armá la lista de
    ids (la misma que vas a usar en producción).
 
-3. Foto previa de los lotes afectados, para comprobar después que no cambiaron:
+3. Foto previa de los lotes afectados, para comprobar después que no cambiaron.
+   El apply borra las reservas, así que la lista de lotes se fija **ahora**, en
+   un archivo, y la foto de después (paso 7) reutiliza ese mismo archivo. No
+   vuelvas a derivarla de `pending_inventory_reservations` después del apply:
+   saldría vacía.
 
    ```bash
    IDS="'<id1>','<id2>'"   # la lista, entre comillas simples
-   docker compose exec -T postgres sh -lc 'psql -X -U "$POSTGRES_USER" -d "$POSTGRES_DB"' \
+   # 3a. Lista fija de lotes reservados por esos pendientes (un id por línea).
+   docker compose exec -T postgres sh -lc 'psql -X -A -t -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' \
+     > /var/tmp/reservas-fantasma-lotes-ids.txt <<SQL
+   SELECT DISTINCT "batchId" FROM pending_inventory_reservations
+    WHERE "pendingId" IN ($IDS) ORDER BY 1;
+   SQL
+   LOTES="$(grep -E '^[a-z0-9]+$' /var/tmp/reservas-fantasma-lotes-ids.txt | sed "s/.*/'&'/" | paste -sd, -)"
+   test -n "$LOTES" && echo "lotes: $LOTES" || echo "ninguna reserva: revisá la lista antes de seguir"
+   # 3b. Foto de esos lotes.
+   docker compose exec -T postgres sh -lc 'psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' \
      > /var/tmp/reservas-fantasma-lotes-antes.txt <<SQL
    SELECT pb.id, pb."batchCode", pb.quantity FROM product_batches pb
-    WHERE pb.id IN (SELECT "batchId" FROM pending_inventory_reservations WHERE "pendingId" IN ($IDS))
+    WHERE pb.id IN ($LOTES)
     ORDER BY pb.id;
    SQL
    ```
@@ -279,10 +293,23 @@ verificado, el runbook se detiene acá.
    SQL
    ```
 
-   Volvé a sacar la foto de lotes del paso 3 en
-   `/var/tmp/reservas-fantasma-lotes-despues.txt` y compará:
-   `diff /var/tmp/reservas-fantasma-lotes-{antes,despues}.txt` no tiene que
-   mostrar ninguna diferencia. Los mismos lotes, con las mismas cantidades.
+   Volvé a sacar la foto de lotes con la **misma** lista fija del paso 3
+   (`/var/tmp/reservas-fantasma-lotes-ids.txt`, guardada antes del apply) y
+   compará:
+
+   ```bash
+   LOTES="$(grep -E '^[a-z0-9]+$' /var/tmp/reservas-fantasma-lotes-ids.txt | sed "s/.*/'&'/" | paste -sd, -)"
+   docker compose exec -T postgres sh -lc 'psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' \
+     > /var/tmp/reservas-fantasma-lotes-despues.txt <<SQL
+   SELECT pb.id, pb."batchCode", pb.quantity FROM product_batches pb
+    WHERE pb.id IN ($LOTES)
+    ORDER BY pb.id;
+   SQL
+   diff /var/tmp/reservas-fantasma-lotes-{antes,despues}.txt
+   ```
+
+   `diff` no tiene que mostrar ninguna diferencia: los mismos lotes, con las
+   mismas cantidades.
 
 8. En la aplicación, cada pendiente aparece en espera (no en amarillo) y su
    faltante figura en Abastecimiento.

@@ -428,6 +428,35 @@ describe("releasePhantomClaims · se niega sin escribir", () => {
     await expectRefusedUnchanged(pending.id, "ARRIVED_AT_WAREHOUSE");
   });
 
+  it("faltante EN_BODEGA aunque la disponibilidad no haya pasado a LLEGO_BODEGA (llegada parcial)", async () => {
+    const productId = await product("LLEGADA PARCIAL");
+    const batch = await legacyBatch(productId, 2);
+    const pending = await phantomPending(productId, batch.id, 3, 1);
+    await prisma.missingItem.updateMany({ where: { originId: pending.id }, data: { status: "EN_BODEGA" } });
+    expect((await prisma.pending.findUniqueOrThrow({ where: { id: pending.id } })).availabilityStatus).toBe(
+      "DISPONIBLE_PARCIAL",
+    );
+
+    await expectRefusedUnchanged(pending.id, "ARRIVED_AT_WAREHOUSE");
+  });
+
+  it("apply con un faltante EN_BODEGA en la lista no escribe NINGUNO", async () => {
+    const productId = await product("EN BODEGA MIXTO");
+    const batch = await legacyBatch(productId, 4);
+    const ok = await phantomPending(productId, batch.id, 2, 2, minutesAgo(70));
+    const arrived = await phantomPending(productId, batch.id, 3, 1, minutesAgo(65));
+    await prisma.missingItem.updateMany({ where: { originId: arrived.id }, data: { status: "EN_BODEGA" } });
+    const before = await snapshot();
+
+    const report = await releasePhantomClaims({ actorId, pendingIds: [ok.id, arrived.id], apply: true });
+
+    expect(report.applied).toBe(false);
+    expect(report.items.map((item) => item.outcome)).toEqual(["planned", "refused"]);
+    expect(report.items[1]?.refusals.map((r) => r.code)).toEqual(["ARRIVED_AT_WAREHOUSE"]);
+    expect(phantomClaimReleaseExitCode(report)).toBe(3);
+    expect(await snapshot()).toEqual(before);
+  });
+
   it("entrada posterior del mismo producto sin lote vinculado (no se puede descartar)", async () => {
     const productId = await product("SIN VINCULO");
     const batch = await legacyBatch(productId, 2);

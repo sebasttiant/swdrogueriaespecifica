@@ -32,7 +32,8 @@ import {
 // Se niega, sin escribir, ante cualquier evidencia de llegada real o de
 // actividad comercial: pendiente terminal, entregas, facturación, reserva
 // sobre un lote con entrada creada en/después del alta, asignación de una
-// entrada, llegada marcada (LLEGO_BODEGA) o un riel ambiguo.
+// entrada, llegada marcada (LLEGO_BODEGA o faltante EN_BODEGA) o un riel
+// ambiguo.
 //
 // Dry-run por defecto. `--apply` exige `CONFIRM_REPAIR_APPLY` exacto y, como
 // los demás guiones de reparación, `DEPLOY_TARGET` igual al hostname del host
@@ -423,6 +424,15 @@ async function planRelease(tx: Tx, pendingId: string): Promise<Plan> {
     refusals.push({
       code: "ARRIVED_AT_WAREHOUSE",
       detail: "Bodega marcó la llegada física (LLEGO_BODEGA): cargar la entrada, no liberar.",
+    });
+  }
+  // Una llegada física parcial ("Ya llegó" sobre el faltante) deja el riel en
+  // EN_BODEGA sin pasar necesariamente el pendiente a LLEGO_BODEGA: también es
+  // evidencia de llegada real.
+  for (const rail of openRails.filter((candidate) => candidate.status === "EN_BODEGA")) {
+    refusals.push({
+      code: "ARRIVED_AT_WAREHOUSE",
+      detail: `El faltante ${rail.id} está EN_BODEGA (bodega marcó la llegada): cargar la entrada, no liberar.`,
     });
   }
   for (const row of reservationRows.filter((reservation) => reservation.laterEntry)) {
